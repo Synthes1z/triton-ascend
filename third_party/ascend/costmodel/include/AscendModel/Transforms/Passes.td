@@ -207,7 +207,9 @@ def SelectSimdSimtCostModelPass
            "Resolved layout/V1 capability shared by scoring, materialization, and reporting">,
     Option<"reportFile", "report-file", "std::string",
            /*default=*/"\"\"",
-           "Optional JSONL path for the C++ selection report">
+           "Optional selection report path (replace snapshot, append for .jsonl)">,
+    Option<"reportAppend", "report-append", "bool", /*default=*/"false",
+           "Append a JSON line even for paths without the .jsonl suffix">
   ];
 }
 

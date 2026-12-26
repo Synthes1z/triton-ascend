@@ -79,7 +79,7 @@ def test_cpp_profile_cache_tracks_bitwise_asset(tmp_path):
 
 
 def test_python_cache_tracks_bitwise_asset(tmp_path):
-    source = (ROOT / 'third_party/ascend/backend/compiler.py').read_text()
+    source = (ROOT / 'third_party/ascend/backend/costmodel_helpers.py').read_text()
     function = next(n for n in ast.parse(source).body
                     if isinstance(n, ast.FunctionDef) and n.name == '_auto_simt_asset_hash')
     namespace = {'Path': Path, 'json': json, 'hashlib': hashlib}

@@ -1,5 +1,6 @@
 import importlib.util
 import inspect
+import json
 import sys
 import tempfile
 import types
@@ -9,8 +10,7 @@ from pathlib import Path
 
 class CompilerCostmodelContractTest(unittest.TestCase):
 
-    @staticmethod
-    def _load_compiler_module():
+    def _load_compiler_module(self):
         stubbed_modules = [
             "ctypes",
             "triton",
@@ -18,13 +18,27 @@ class CompilerCostmodelContractTest(unittest.TestCase):
             "triton._C.libtriton",
             "triton._C.libtriton.ascend",
             "triton.backends.ascend",
+            "triton.backends.ascend.costmodel_helpers",
+            "triton.backends.ascend.debug_line_rewriter",
+            "triton.backends.ascend.block_batching",
+            "triton.backends.ascend.block_batching_worker",
+            "triton.backends.ascend.block_batching_report",
+            "triton.backends.ascend.program_grid",
             "triton.backends.ascend.utils",
             "triton.backends.ascend.driver",
             "triton.backends.compiler",
             "triton.runtime",
             "triton.runtime.cache",
         ]
-        saved_modules = {name: sys.modules.get(name) for name in stubbed_modules}
+
+        def restore_module(name, saved):
+            if saved is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = saved
+
+        for name in stubbed_modules:
+            self.addCleanup(restore_module, name, sys.modules.get(name))
         ctypes_stub = types.ModuleType("ctypes")
         ctypes_stub.c_int64 = int
         sys.modules["ctypes"] = ctypes_stub
@@ -38,6 +52,7 @@ class CompilerCostmodelContractTest(unittest.TestCase):
                 return Dummy()
 
         triton_mod = types.ModuleType("triton")
+        triton_mod.knobs = Dummy()
         triton_c_mod = types.ModuleType("triton._C")
         ascend_backend_mod = types.ModuleType("triton.backends.ascend")
         ascend_backend_mod._apply_ascend_patch = lambda: None
@@ -51,6 +66,14 @@ class CompilerCostmodelContractTest(unittest.TestCase):
 
         utils_mod = types.ModuleType("triton.backends.ascend.utils")
         for name in [
+                "is_register_based_arch",
+                "_check_bishengir_supports_optimized_metaop",
+                "_warn_deprecated_npu_option",
+                "_warn_deprecated_ascend_env_vars",
+                "graph_ub_budget_bytes_for_arch",
+                "l0_size_in_kbytes_for_arch",
+                "ub_size_in_kbytes_for_arch",
+                "is_cann_version_at_least",
                 "_check_bishengir_api_change",
                 "_check_bishengir_able_save_ir",
                 "_check_bishengir_is_regbased",
@@ -76,6 +99,8 @@ class CompilerCostmodelContractTest(unittest.TestCase):
                 "get_cann_version_file_hash",
         ]:
             setattr(utils_mod, name, lambda *args, **kwargs: False)
+        utils_mod._multibuffer_mode_to_tuple = lambda mode: mode
+        utils_mod._remove_deprecated_npu_options = lambda options, **kwargs: dict(options)
         utils_mod._get_auto_blockify_blacklist_reasons = lambda *args, **kwargs: []
         utils_mod._is_auto_map_parallel_blocks_enabled = lambda *args, **kwargs: False
         utils_mod.get_cann_version_file_hash = lambda *args, **kwargs: ""
@@ -92,7 +117,7 @@ class CompilerCostmodelContractTest(unittest.TestCase):
 
         class GPUTarget:
 
-            def __init__(self, backend="npu", arch="910B"):
+            def __init__(self, backend="npu", arch="Ascend910B3"):
                 self.backend = backend
                 self.arch = arch
 
@@ -135,28 +160,83 @@ class CompilerCostmodelContractTest(unittest.TestCase):
         })
 
         module_path = Path(__file__).resolve().parents[2] / "backend" / "compiler.py"
-        spec = importlib.util.spec_from_file_location("ascend_compiler_under_test", module_path)
+        ascend_backend_mod.__path__ = [str(module_path.parent)]
+        sys.modules.pop("triton.backends.ascend.costmodel_helpers", None)
+        spec = importlib.util.spec_from_file_location("triton.backends.ascend.compiler", module_path)
         module = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(module)
-        for name, saved in saved_modules.items():
-            if saved is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = saved
         return module, dump_mgr, GPUTarget
 
-    def test_parse_options_costmodel_forces_no_bytecode(self):
+    def test_parse_options_costmodel_uses_text_ir(self):
         cmplr, _dump_mgr, GPUTarget = self._load_compiler_module()
 
-        backend = cmplr.AscendBackend(GPUTarget(backend="npu", arch="910B"))
+        backend = cmplr.AscendBackend(GPUTarget(backend="npu", arch="Ascend910B3"))
 
         opt_plain = backend.parse_options({})
-        self.assertTrue(opt_plain.use_bytecode)
+        self.assertFalse(opt_plain.use_bytecode)
 
-        opt_costmodel = backend.parse_options({"enable_costmodel_backend": True})
-        self.assertTrue(opt_costmodel.enable_costmodel_backend)
+        self.assertFalse(opt_plain.auto_simt_scope_dump_append)
+        opt_costmodel = backend.parse_options({
+            "auto_simt_scope_mode": "report",
+            "auto_simt_scope_dump_append": True,
+            "use_bytecode": True,
+        })
+        self.assertTrue(opt_costmodel.auto_simt_scope_dump_append)
+        self.assertEqual(opt_costmodel.auto_simt_scope_mode, "report")
         self.assertFalse(opt_costmodel.use_bytecode)
+
+    def test_report_snapshot_and_append(self):
+        cmplr, _, _ = self._load_compiler_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, append in (("snapshot.json", False), ("stream.jsonl", False), ("stream.json", True)):
+                path = Path(temporary) / name
+                for value in (10, 2):
+                    cmplr._write_costmodel_report(path, json.dumps({"value": value}), append)
+                records = [json.loads(line)["value"] for line in path.read_text().splitlines()]
+                self.assertEqual(records, [2] if name == "snapshot.json" else [10, 2])
+
+    def test_fallback_event_uses_only_selectable_native_target(self):
+        cmplr, _, _ = self._load_compiler_module()
+        original = {"applied": True, "completion_floor_system_cycles": 14500}
+        report = {
+            "candidate_costs": {"all_simd": 15000},
+            "candidate_elapsed_costs": {"all_simd": 15568},
+            "selected_route_elapsed_prediction": {
+                "candidate": "all_simt_only",
+                "superblock_factor": 2,
+                "event_elapsed_prediction": original,
+            },
+        }
+        feedback = {"post_backend_selected_candidate": "all_simd"}
+
+        def predict(candidate, factor):
+            self.assertEqual((candidate, factor), ("all_simd", 1))
+            return {
+                "candidate": candidate,
+                "superblock_factor": factor,
+                "event_elapsed_prediction": {
+                    "applied": True,
+                    "formula": "profiled_structural_elapsed_system_cycles / system_counter_frequency_mhz",
+                    "completion_floor_system_cycles": 12760,
+                    "base_prediction_system_counter_cycles": 15568,
+                    "predicted_system_counter_cycles": 12760,
+                },
+            }
+
+        for legal in (True, False):
+            report["selectable_candidates"] = ["all_simd"] if legal else ["all_simt_only"]
+            metadata = {"auto_simt_scope_report": json.dumps(report)}
+            probe = predict if legal else self.fail
+            cmplr._attach_backend_cross_route_feedback(metadata, feedback, predict_route=probe)
+            elapsed = json.loads(metadata["auto_simt_scope_report"])["selected_route_elapsed_prediction"]
+            event = elapsed["event_elapsed_prediction"]
+            if legal:
+                self.assertEqual(event["completion_floor_system_cycles"], 12760)
+                self.assertEqual(event["predicted_microseconds"], 12.76)
+                self.assertEqual(event["base_prediction_system_counter_cycles"], 15568)
+            else:
+                self.assertEqual(event, original)
 
     def test_costmodel_profiles_use_canonical_source_in_checkout(self):
         cmplr, _dump_mgr, _GPUTarget = self._load_compiler_module()
@@ -187,7 +267,7 @@ class CompilerCostmodelContractTest(unittest.TestCase):
             compiler.parent.mkdir(parents=True)
             profiles.mkdir(parents=True)
             legacy_profiles.mkdir()
-            cmplr.__file__ = str(compiler)
+            cmplr._costmodel_profiles_dir.__globals__["__file__"] = str(compiler.with_name("costmodel_helpers.py"))
 
             self.assertEqual(cmplr._costmodel_profiles_dir(), profiles)
 

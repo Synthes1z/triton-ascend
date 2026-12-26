@@ -99,8 +99,8 @@ def test_route_transform_capability_is_single_resolved_fact():
     assert capability["layout_coalescing_applied"]
     assert capability["layout_coalescing_factor"] == 8
     assert capability["auto_blockify_v1_materializable"]
-    assert capability["modeled_superblock_factors"] == [1, 2, 4, 8, 16, 32, 64]
-    assert capability["whole_kernel_superblock_factors"] == [1, 2, 4, 8, 16]
+    assert capability["modeled_superblock_factors"] == [1, 2, 4, 8]
+    assert capability["whole_kernel_superblock_factors"] == [1, 2, 4, 8]
     assert capability["scope_superblock_factors"] == [1, 2, 4]
     assert capability["source_logical_program_count_hint"] == 9
     assert capability["logical_program_count_hint"] == 2
@@ -108,7 +108,7 @@ def test_route_transform_capability_is_single_resolved_fact():
         "full_group_count": 0,
         "tail_count": 2,
     }
-    assert capability["superblock_runtime_groups"]["16"] == {
+    assert capability["superblock_runtime_groups"]["8"] == {
         "full_group_count": 0,
         "tail_count": 2,
     }
@@ -117,9 +117,9 @@ def test_route_transform_capability_is_single_resolved_fact():
 @pytest.mark.parametrize(
     "num_warps,expected",
     [
-        (1, [1, 2, 4, 8, 16, 32, 64]),
-        (2, [1, 2, 4, 8, 16, 32]),
-        (4, [1, 2, 4, 8, 16]),
+        (1, [1, 2, 4, 8]),
+        (2, [1, 2, 4, 8]),
+        (4, [1, 2, 4, 8]),
         (8, [1, 2, 4, 8]),
         (16, [1, 2, 4]),
         (32, [1, 2]),
@@ -251,10 +251,28 @@ def test_backend_reranking_refreshes_elapsed_breakdown():
             },
         },
     }
-    factor, _, updated = _select_backend_resource_aware_factor(report, {1: {}, 2: {}}, 2)
+
+    def predict(candidate, factor):
+        assert (candidate, factor) == ("all_simt_only", 1)
+        return {
+            "candidate": candidate,
+            "superblock_factor": factor,
+            "event_elapsed_prediction": {
+                "applied": True,
+                "completion_floor_system_cycles": 300,
+                "base_prediction_system_counter_cycles": 200,
+                "predicted_system_counter_cycles": 300,
+            },
+        }
+
+    factor, _, updated = _select_backend_resource_aware_factor(report, {1: {}, 2: {}}, 2, predict_route=predict)
     elapsed = json.loads(updated)["selected_route_elapsed_prediction"]
 
     assert factor == 1
+    event = elapsed["event_elapsed_prediction"]
+    assert event["completion_floor_system_cycles"] == 300
+    assert event["base_prediction_system_counter_cycles"] == 335
+    assert event["predicted_microseconds"] == 0.335
     assert elapsed["effective_kernel_launch_system_cycles"] == 120.0
     assert elapsed["global_load_completion_system_cycles"] == 10.0
     assert elapsed["runtime_argument_setup_system_cycles"] == 5.0
@@ -270,7 +288,8 @@ def test_backend_reranking_refreshes_elapsed_breakdown():
 
 
 @pytest.mark.parametrize("programs,critical_offset,working_parents", [(97, 235, 49), (112, 275, 56)])
-def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset, working_parents):
+@pytest.mark.parametrize("report_name", ["report.json", "report.jsonl"])
+def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset, working_parents, report_name):
     from triton._C.libtriton import ascend, ir
     from triton.backends.ascend.compiler import _costmodel_profiles_dir
 
@@ -300,13 +319,16 @@ def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset
     ascend.passes.ttir.add_auto_blockify_v1(transform, 56, 1)
     transform.run(module, "auto_blockify_v1")
     profile = _costmodel_profiles_dir() / "simd_simt" / "ascend_950pr_simd_simt_v1.json"
-    report = tmp_path / "report.jsonl"
+    report = tmp_path / report_name
+    report.write_text("{}\n")
     caps = json.dumps({"physical_vector_core_count_hint": 56, "physical_aicore_count_hint": 28})
     pm = ir.pass_manager(context)
     ascend.passes.ttir.add_select_simd_simt_costmodel(pm, "report", str(profile), "Ascend950PR_9579", 4, True, False,
                                                       False, 1, 1, programs, "", caps, str(report))
     pm.run(module, "critical_parent")
-    route = json.loads(report.read_text().splitlines()[-1])["stage_model"]["routes"]["all_simd"]
+    records = [json.loads(line) for line in report.read_text().splitlines()]
+    assert records[:-1] == ([{}] if report.suffix == ".jsonl" else [])
+    route = records[-1]["stage_model"]["routes"]["all_simd"]
 
     # With 97 tiles, only 48 parents get two tiles. With 112, all 56 do.
     assert route["runtime_physical_program_count"] == 56

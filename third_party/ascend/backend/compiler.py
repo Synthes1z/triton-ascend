@@ -66,7 +66,7 @@ from .costmodel_helpers import (
     _select_backend_resource_aware_factor,
     _selected_npuir_superblock_factor,
     _skip_simd_simt_layout_merge,
-    _write_text_atomically,
+    _write_costmodel_report,
     _validate_partition_and_bind_sub_block,
 )
 
@@ -362,7 +362,7 @@ def _update_dynamic_cv_costmodel_report(metadata, opt, requested, rc, rc_readabl
     updated = json.dumps(data, sort_keys=True, separators=(",", ":"))
     metadata["auto_simt_scope_report"] = updated
     if dump_path := metadata.get("auto_simt_scope_dump"):
-        _write_text_atomically(dump_path, updated)
+        _write_costmodel_report(dump_path, updated, metadata.get("auto_simt_scope_dump_append", False))
 
 
 def _adjust_metadata_by_module_result(mod, metadata, opt, **kwargs):
@@ -2113,6 +2113,7 @@ class NPUOptions:
     # Empty/"off" disables the route model; "auto" selects, "report" dumps.
     auto_simt_scope_mode: str = ""
     auto_simt_scope_dump: str = ""
+    auto_simt_scope_dump_append: bool = False
     auto_simt_model_profile: str = ""
     # Content digest is populated in __post_init__ so profile edits invalidate
     # the Triton compile cache even when the path itself is unchanged.
@@ -2350,6 +2351,28 @@ def _custom_core_count_options(metadata):
     return []
 
 
+def _predict_backend_route(metadata, opt, candidate, factor):
+    """Ask the native model for the final route's Event without materializing it."""
+    if not metadata.get("auto_simt_route_neutral_ttir") or not metadata.get("route_transform_capability"):
+        return {}
+    probe = dict(metadata)
+    probe["compile_mode"] = "simd_simt"
+    capability = json.loads(probe["route_transform_capability"])
+    capability["backend_forced_route_candidate"] = candidate
+    if candidate == "all_simt_only":
+        capability["whole_kernel_superblock_factors"] = [factor]
+    probe["route_transform_capability"] = json.dumps(capability)
+    probe_opt = copy.copy(opt)
+    object.__setattr__(probe_opt, "auto_simt_scope_mode", "report")
+    object.__setattr__(probe_opt, "auto_simt_scope_dump", "")
+    mod = _parse_ttir_text(probe["auto_simt_route_neutral_ttir"])
+    if probe.get("ttir_layout_merge_applied"):
+        _run_ttir_layout_merge(mod, probe)
+    analysis = _build_costmodel_analysis_ttir(mod, probe, probe_opt)
+    _run_cpp_simd_simt_costmodel(mod, probe, probe_opt, analysis)
+    return json.loads(probe["auto_simt_scope_report"]).get("selected_route_elapsed_prediction", {})
+
+
 def ttir_to_npubin(mod, metadata, opt):
     force_simt_only = bool(getattr(opt, "force_simt_only", False) or metadata.get("force_simt_only", False))
     num_warps = metadata.get("num_warps", opt.num_warps)
@@ -2507,15 +2530,25 @@ def ttir_to_npubin(mod, metadata, opt):
                     factor_resources[factor] = representative
                 compiled[factor] = (Path(factor_bin_path).read_bytes(), factor_ret)
 
+            def predict_route(candidate, factor):
+                return _predict_backend_route(metadata, opt, candidate, factor)
+
             chosen_factor, feedback, updated_report = _select_backend_resource_aware_factor(
                 metadata.get("auto_simt_scope_report", ""), factor_resources, selected_factor, num_warps=num_warps,
                 private_load_group_cycles=_private_stack_dependent_load_group_cycles(opt.arch),
-                allow_mixed=not metadata.get("auto_simt_disallow_mixed", False))
+                allow_mixed=not metadata.get("auto_simt_disallow_mixed", False), predict_route=predict_route)
             if chosen_factor not in compiled:
                 if selected_factor in compiled:
                     chosen_factor = selected_factor
                 elif compiled:
+                    # No resource remarks were available. Keep the compiler's
+                    # narrow fallback without inventing allocation evidence.
                     chosen_factor = min(compiled)
+                    report_data["selected_superblock_factor"] = chosen_factor
+                    report_data["selected_route_elapsed_prediction"] = predict_route("all_simt_only", chosen_factor)
+                    feedback = {"policy": "factor_compile_fallback", "selected_factor": chosen_factor}
+                    report_data["backend_resource_feedback"] = feedback
+                    updated_report = json.dumps(report_data, sort_keys=True, separators=(",", ":"))
                 else:
                     # A pure-SIMT candidate can be structurally legal yet
                     # exceed the backend's per-thread stack limit at every
@@ -2538,8 +2571,8 @@ def ttir_to_npubin(mod, metadata, opt):
                         # fallback path to rewrite it with the actual route.
                         reroute_metadata["auto_simt_scope_report"] = metadata.get(
                             "auto_simt_scope_report", "")
-                        reroute_metadata["auto_simt_scope_dump"] = metadata.get(
-                            "auto_simt_scope_dump", "")
+                        reroute_metadata["auto_simt_scope_dump"] = opt.auto_simt_scope_dump
+                        reroute_metadata["auto_simt_scope_dump_append"] = opt.auto_simt_scope_dump_append
                         reroute_metadata["backend_resource_feedback"] = feedback
                         reroute_metadata["compile_mode"] = "simd"
                         reroute_metadata["parallel_mode"] = "simd"
@@ -2576,7 +2609,7 @@ def ttir_to_npubin(mod, metadata, opt):
                         # otherwise audits keep the pre-probe SIMT estimate
                         # next to a materialized SIMD binary.
                         _attach_backend_cross_route_feedback(
-                            reroute_metadata, feedback, pre_backend_candidate="all_simt_only")
+                            reroute_metadata, feedback, predict_route=predict_route)
                         metadata.clear()
                         metadata.update(reroute_metadata)
                         return rerouted_binary
@@ -2600,7 +2633,7 @@ def ttir_to_npubin(mod, metadata, opt):
                 metadata["auto_simt_superblock_factor"] = chosen_factor
                 metadata["auto_simt_scope_report"] = updated_report
                 if getattr(opt, "auto_simt_scope_dump", ""):
-                    _write_text_atomically(getattr(opt, "auto_simt_scope_dump", ""), updated_report)
+                    _write_costmodel_report(opt.auto_simt_scope_dump, updated_report, opt.auto_simt_scope_dump_append)
             post_backend_candidate = feedback.get("post_backend_selected_candidate", "all_simt_only")
             if (metadata.get("auto_simt_disallow_mixed") and
                     post_backend_candidate == "mixed_simd_simt"):
@@ -2636,12 +2669,12 @@ def ttir_to_npubin(mod, metadata, opt):
                 if failures:
                     reroute_metadata["backend_superblock_factor_compile_failures"] = failures
                 reroute_metadata["backend_resource_feedback"] = feedback
+                reroute_metadata["auto_simt_scope_dump"] = opt.auto_simt_scope_dump
+                reroute_metadata["auto_simt_scope_dump_append"] = opt.auto_simt_scope_dump_append
                 _attach_backend_cross_route_feedback(reroute_metadata, feedback, updated_report)
                 reroute_metadata.pop("auto_simt_route_neutral_ttir", None)
                 metadata.clear()
                 metadata.update(reroute_metadata)
-                if getattr(opt, "auto_simt_scope_dump", ""):
-                    _write_text_atomically(getattr(opt, "auto_simt_scope_dump", ""), metadata["auto_simt_scope_report"])
                 return rerouted_binary
             metadata.pop("auto_simt_route_neutral_ttir", None)
             return chosen_binary

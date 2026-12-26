@@ -275,13 +275,14 @@ anchorPlansHaveCompatibleIndices(const SimtAnchorPlan &analysis,
   return true;
 }
 
-static LogicalResult writeJSONReport(llvm::StringRef path, llvm::StringRef json) {
+static LogicalResult writeJSONReport(llvm::StringRef path, llvm::StringRef json,
+                                     bool append) {
   if (path.empty())
     return success();
   std::error_code error;
-  // Only explicit JSONL destinations collect multiple selection records.
-  const auto flags = path.ends_with(".jsonl") ? llvm::sys::fs::OF_Append
-                                             : llvm::sys::fs::OF_None;
+  const auto flags = (append || path.ends_with(".jsonl"))
+                         ? llvm::sys::fs::OF_Append
+                         : llvm::sys::fs::OF_None;
   llvm::raw_fd_ostream os(path, error, flags);
   if (error)
     return failure();
@@ -594,7 +595,7 @@ struct SelectSimdSimtCostModelPass
         llvm::formatv("{0}", llvm::json::Value(std::move(reportJSON))).str();
     module->setAttr(kReportJSONAttr, builder.getStringAttr(json));
 
-    if (failed(writeJSONReport(reportFile.getValue(), json)))
+    if (failed(writeJSONReport(reportFile.getValue(), json, reportAppend)))
       module.emitWarning("failed to write C++ SIMD/SIMT report to ")
           << reportFile.getValue();
   }

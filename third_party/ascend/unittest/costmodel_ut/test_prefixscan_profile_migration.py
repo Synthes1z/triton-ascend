@@ -125,7 +125,7 @@ def test_prefixscan_asset_changes_binary_cache_key(tmp_path):
     import ast
     import hashlib
 
-    source = (ROOT / 'third_party/ascend/backend/compiler.py').read_text()
+    source = (ROOT / 'third_party/ascend/backend/costmodel_helpers.py').read_text()
     function = next(n for n in ast.parse(source).body
                     if isinstance(n, ast.FunctionDef) and n.name == '_auto_simt_asset_hash')
     namespace = {'Path': Path, 'json': json, 'hashlib': hashlib}

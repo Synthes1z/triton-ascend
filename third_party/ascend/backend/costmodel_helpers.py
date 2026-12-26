@@ -28,9 +28,13 @@ from triton.backends.ascend.utils import (
 )
 
 
-def _write_text_atomically(path, text):
-    """Publish a compiler report without interleaving concurrent writers."""
+def _write_costmodel_report(path, text, append=False):
+    """Replace a snapshot atomically or append one JSONL record."""
     destination = Path(path)
+    if append or destination.suffix == ".jsonl":
+        with destination.open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(text.rstrip("\n") + "\n")
+        return
     temporary = destination.with_name(
         f".{destination.name}.{os.getpid()}.tmp")
     temporary.write_text(text, encoding="utf-8", newline="\n")
@@ -396,8 +400,32 @@ def _is_triangular_recurrence_stage_model(stage_model):
         return False
 
 
+def _refresh_backend_event(prediction, native_prediction):
+    """Rebase a native Event only when it belongs to the materialized route."""
+    event = native_prediction.get("event_elapsed_prediction") if isinstance(native_prediction, dict) else None
+    if (not isinstance(event, dict) or not event.get("applied")
+            or native_prediction.get("candidate") != prediction["candidate"]
+            or native_prediction.get("superblock_factor", 1) != prediction["superblock_factor"]):
+        prediction.pop("event_elapsed_prediction", None)
+        return
+    event = dict(event)
+    base = prediction["predicted_system_counter_cycles"]
+    floor = float(event.get("completion_floor_system_cycles") or 0.0)
+    # Structural targets are complete intervals, even when below the base.
+    # Native semantic fits can also supply an exact interval below their base.
+    native_base = event.get("base_prediction_system_counter_cycles", base)
+    exact = (event.get("formula", "").startswith("profiled_structural_elapsed_system_cycles")
+             or event.get("predicted_system_counter_cycles", base) < native_base)
+    cycles = floor if exact else max(base, floor)
+    event["base_prediction_system_counter_cycles"] = base
+    event["predicted_system_counter_cycles"] = cycles
+    frequency = float(prediction.get("system_counter_frequency_mhz", 1000.0))
+    event["predicted_microseconds"] = cycles / max(1.0, frequency)
+    prediction["event_elapsed_prediction"] = event
+
+
 def _select_backend_resource_aware_factor(report, factor_resources, selected_factor, num_warps=1,
-                                          private_load_group_cycles=0.0, allow_mixed=True):
+                                          private_load_group_cycles=0.0, allow_mixed=True, predict_route=None):
     """Reject SuperBlock factors that cross a backend allocation cliff.
 
     The StageCostModel runs before register allocation, so it cannot know that
@@ -682,6 +710,9 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
         elapsed = report_data.get("selected_route_elapsed_prediction")
         if (isinstance(elapsed, dict) and elapsed.get("candidate") == "all_simt_only"
                 and feedback.get("post_backend_selected_candidate", "all_simt_only") == "all_simt_only"):
+            native_prediction = dict(elapsed)
+            if chosen != int(elapsed.get("superblock_factor", selected_factor)):
+                native_prediction = predict_route("all_simt_only", chosen) if predict_route else {}
             elapsed["pre_backend_base_selection_score"] = legal_scores[chosen]
             elapsed["base_selection_score"] = chosen_score
             elapsed["superblock_factor"] = chosen
@@ -733,6 +764,7 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                     total += fixed
                 elapsed["predicted_system_counter_cycles"] = total
                 elapsed["predicted_microseconds"] = total / max(1.0, frequency)
+            _refresh_backend_event(elapsed, native_prediction)
     updated_report = json.dumps(report_data, sort_keys=True, separators=(",", ":"))
     return chosen, feedback, updated_report
 
@@ -770,7 +802,7 @@ def _metadata_for_backend_cross_route_rerun(metadata, rejected_factors, opt, for
 
 
 def _attach_backend_cross_route_feedback(metadata, feedback, adjusted_report=None,
-                                         pre_backend_candidate="all_simt_only"):
+                                         pre_backend_candidate="all_simt_only", predict_route=None):
     """Keep backend evidence in the report produced by the materialized reroute.
 
     A whole-SIMT candidate can be structurally legal but fail every backend
@@ -828,24 +860,16 @@ def _attach_backend_cross_route_feedback(metadata, feedback, adjusted_report=Non
                 "predicted_microseconds": elapsed_total / max(1.0, frequency),
                 "reason": "backend_resource_cross_route_reselection",
             })
-            if selected_candidate == "all_simd":
-                prediction["superblock_factor"] = 1
-            # An illegal fallback can have a diagnostic cost but no usable
-            # Event estimate. Keep the original Event intact in that case.
-            event = prediction.get("event_elapsed_prediction")
+            factor = int((selected_route or {}).get("route_superblock_factor", 1) or 1)
+            prediction["superblock_factor"] = factor
+            # An illegal fallback has a diagnostic cost but no usable Event.
             selectable = report_data.get("selectable_candidates")
-            if (isinstance(event, dict) and event.get("applied")
-                    and (not isinstance(selected_route, dict) or selected_route.get("legal", True))
+            if ((not isinstance(selected_route, dict) or selected_route.get("legal", True))
                     and (selectable is None or selected_candidate in selectable)):
-                floor = float(event.get("completion_floor_system_cycles") or 0.0)
-                old_base = float(event.get("base_prediction_system_counter_cycles") or 0.0)
-                old_cycles = float(event.get("predicted_system_counter_cycles") or 0.0)
-                # Native exact completion intervals can be below their base.
-                # Preserve those and avoid recalibrating a fresh native Event.
-                event["base_prediction_system_counter_cycles"] = elapsed_total
-                if old_base != elapsed_total and not (old_cycles == floor and old_base > floor):
-                    event["predicted_system_counter_cycles"] = max(elapsed_total, floor)
-                    event["predicted_microseconds"] = max(elapsed_total, floor) / max(1.0, frequency)
+                # A materialized reroute already has its native prediction.
+                # Compilation fallback bypasses Auto and needs a fresh probe.
+                native_prediction = predict_route(selected_candidate, factor) if predict_route else old_elapsed
+                _refresh_backend_event(prediction, native_prediction)
             report_data["selected_route_elapsed_prediction"] = prediction
         except (TypeError, ValueError, ZeroDivisionError):
             pass
@@ -867,7 +891,7 @@ def _attach_backend_cross_route_feedback(metadata, feedback, adjusted_report=Non
     metadata["auto_simt_scope_report"] = updated
     dump_path = metadata.get("auto_simt_scope_dump")
     if dump_path:
-        _write_text_atomically(dump_path, updated)
+        _write_costmodel_report(dump_path, updated, metadata.get("auto_simt_scope_dump_append", False))
 
 
 def _default_auto_simt_profile_name(arch: str) -> str:
@@ -1250,11 +1274,16 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
             probe_report = ascend.ir.get_string_attr(mod, "ascend.simt_costmodel.report_json")
             capability_json = _force_auto_pure_route_candidate(probe_report, capability_json)
 
+        # The Python binding only accepts a path. Handle explicit append in
+        # Python so even older extensions cannot truncate a JSONL stream.
+        dump_path = getattr(opt, "auto_simt_scope_dump", "")
+        append = bool(getattr(opt, "auto_simt_scope_dump_append", False) or str(dump_path).endswith(".jsonl"))
+        metadata["auto_simt_scope_dump_append"] = append
         _run_cpp_simd_simt_selection_pass(
             mod, mode, profile, opt, num_warps, whole_kernel_superblock_materializable,
             scope_superblock_materializable, whole_kernel_factors, scope_factors,
             capability.get("logical_program_count_hint", 0), analysis_path,
-            capability_json, str(getattr(opt, "auto_simt_scope_dump", "")))
+            capability_json, "" if append else str(dump_path))
 
     report = ascend.ir.get_string_attr(mod, "ascend.simt_costmodel.report_json")
     effective = ascend.ir.get_string_attr(mod, "ascend.simt_costmodel.effective")
@@ -1264,6 +1293,8 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
         superblock_factor = 1
     if not report or effective not in {"all_simd", "all_simt_only", "mixed_simd_simt", "backend_default"}:
         raise RuntimeError("invalid native SIMD/SIMT costmodel result")
+    if dump_path and append:
+        _write_costmodel_report(dump_path, report, append=True)
     _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, num_warps)
     # Auto is restricted to whole-kernel routes.  Keep this fact available to
     # the backend resource-feedback stage so an older native extension cannot
