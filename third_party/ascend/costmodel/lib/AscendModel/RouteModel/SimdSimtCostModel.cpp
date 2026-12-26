@@ -5874,7 +5874,7 @@ completeCandidateCosts(const SimdSimtCostReport &report,
 static void
 populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                                        const CandidateProfile &profile,
-                                       bool automatic) {
+                                       int64_t baseWarpCount, bool automatic) {
   const int64_t kernelArgumentCount = report.kernelArgumentCount;
   auto &prediction = report.selectedRouteElapsed;
   const StageRoutePlan *plan = nullptr;
@@ -5910,7 +5910,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
   prediction.superblockFactor = plan->routeSuperblockFactor;
   prediction.launchExecutionDomain =
       launchExecutionDomain(report.stageModel, *plan).str();
-  prediction.baseWarpCount = profile.hardware.baseSimtWarpCount;
+  prediction.baseWarpCount = baseWarpCount;
   prediction.runtimeSchedulingSlotCount = plan->runtimeSchedulingSlotCount;
   prediction.runtimePhysicalProgramCount = plan->runtimePhysicalProgramCount;
   prediction.runtimeKernelArgumentCount = kernelArgumentCount;
@@ -7380,7 +7380,7 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
           stringifySimdSimtCandidate(forced).str().c_str());
     report.decision = forced;
   }
-  populateSelectedRouteElapsedPrediction(report, profile,
+  populateSelectedRouteElapsedPrediction(report, profile, numWarps,
                                          options.automaticRouteSelection);
   ModuleOp expressionModule =
       options.loopWorkloadModule ? options.loopWorkloadModule : module;

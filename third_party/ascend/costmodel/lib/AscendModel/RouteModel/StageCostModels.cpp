@@ -1455,13 +1455,13 @@ static void mapCompositeDotPaths(StageWorkload &work,
 }
 
 // The legacy single-point startup was fitted before AIC parent pressure.
-// Restrict the replacement to the measured direct FP16 shell. Gather inputs
-// can be owned by a different stage, so inspect the complete partition.
+// When launch owns that pressure, amortize direct transfer setup on the
+// independent cube pipeline. Gather/reduction producers may be separate stages.
 static const LogicalStage *
 findDirectGridDot(const StagePartition &partition, const HardwareProfile &hw) {
-  if (!hw.hasAicParentPressure || hw.target != "Ascend950PR/dav-c310" ||
-      !hw.simd.gridStrideDotCyclesByFlops.count(8192) ||
-      !hw.simd.gridStrideDotStartupCyclesByFlops.count(8192))
+  if (!hw.hasAicParentPressure ||
+      (hw.simd.gridStrideDotCyclesByFlops.empty() &&
+       !hw.simd.gridStrideDotCyclesByFactorAndFlops.count(1)))
     return nullptr;
   const LogicalStage *dot = nullptr;
   for (const LogicalStage &stage : partition.stages) {
@@ -1469,7 +1469,11 @@ findDirectGridDot(const StagePartition &partition, const HardwareProfile &hw) {
     const auto &w = stage.workload;
     if (f.hasIndirectMemory || w.indirectLoadBytes || w.indirectStoreBytes ||
         w.indirectLoadTransactions || w.indirectStoreTransactions ||
-        f.hasAtomicMemory || f.hasLoopCarriedDataDependency)
+        !w.indirectLoadCounts.empty() || !w.indirectStoreCounts.empty() ||
+        !w.segmentedIndirectLoadCounts.empty() ||
+        !w.segmentedIndirectStoreCounts.empty() ||
+        f.hasAtomicMemory || f.hasLoopCarriedDataDependency || f.hasReduction ||
+        f.hasPrefixScan || w.reductionOperations || !w.prefixScanCounts.empty())
       return nullptr;
     if (!f.hasDot)
       continue;
@@ -1478,12 +1482,11 @@ findDirectGridDot(const StagePartition &partition, const HardwareProfile &hw) {
         !f.hasLoop || !f.hasContiguousMemory || !permitsSimdOverlap(stage) ||
         stage.iterationCount < 1 || f.unknownTripCountLoopCount ||
         f.upperBoundLoopCount || f.synchronizationCount ||
-        f.conditionalBranchCount || f.hasReduction ||
-        f.hasPrefixScan || w.loadOperations != 1 || w.storeOperations != 1 ||
-        w.loadBytes != 512 || w.storeBytes != 1024 || w.dotOperations != 1 ||
-        w.dotFlopCounts.size() != 1 || !w.dotFlopCounts.count(8192) ||
-        w.dotShapeCounts.size() != 1 ||
-        !w.dotShapeCounts.count({16, 16, 16, 1, "f16", "f16", "f32", "ieee"}))
+        f.conditionalBranchCount || w.loadOperations <= 0 ||
+        w.storeOperations <= 0 || w.loadBytes <= 0 || w.storeBytes <= 0 ||
+        w.dotOperations != 1 || w.dotFlopCounts.size() != 1 ||
+        w.dotFlopCounts.begin()->first <= 0 ||
+        w.dotFlopCounts.begin()->second != 1)
       return nullptr;
     dot = &stage;
   }
@@ -1977,6 +1980,10 @@ static std::optional<StageResourceCycles> mapWorkload(
           useElementLoadCurve ? elements : warpInstructions;
       const double loadCycles =
           count * interpolateOperationCost(loadCurve, loadCurveWork);
+      // A falling element curve can extrapolate to zero. Leave the entire
+      // transfer (including its warp work and startup) to generic service.
+      if (useElementLoadCurve && bytes > 0 && loadCycles <= 0.0)
+        continue;
       resources.indirectLoadGroup += loadCycles;
       if (!simd && usePerProgramGridStrideLoad)
         resources.gridStrideIndirectLoadPerProgram += loadCycles;

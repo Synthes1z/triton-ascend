@@ -1,8 +1,10 @@
 //===- GridStrideDotTest.cpp - Dynamic SIMD cube pipeline pricing --------===//
 
+#include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "llvm/Support/Error.h"
 #include <gtest/gtest.h>
+#include <memory>
 
 namespace mlir::ascend {
 namespace {
@@ -141,7 +143,12 @@ TEST(GridStrideDot, OtherPipelinesKeepOriginalSetupAndCompletion) {
   };
   check(gridShell(4), false, false, legacyStartup);
   check(gridShell(4), true, true, legacyStartup);
-  check(gridShell(4, 32), true, false, legacyStartup);
+  auto reduction = gridShell(4);
+  reduction.features.hasReduction = true;
+  check(reduction, true, false, legacyStartup);
+  auto scan = gridShell(4);
+  scan.features.hasPrefixScan = true;
+  check(scan, true, false, legacyStartup);
   auto shell = gridShell(4);
   shell.features.hasLoopCarriedDataDependency = true;
   check(shell, true, false, legacyStartup);
@@ -155,6 +162,192 @@ TEST(GridStrideDot, OtherPipelinesKeepOriginalSetupAndCompletion) {
   shell.workload.dotFlopCounts.clear();
   shell.workload.dotShapeCounts.clear();
   check(shell, true, false, 0);
+}
+
+TEST(GridStrideDot, DirectPipelineUsesStructureAcrossTargetsAndShapes) {
+  auto hw = gridProfile();
+  hw.target = "test-device";
+  hw.simd.gridStrideDotCyclesByFlops = {{16384, 150}};
+  hw.simd.gridStrideDotStartupCyclesByFlops = {{16384, 900}};
+  auto shell = gridShell(4, 32);
+  shell.workload.dotShapeCounts.clear();
+  shell.workload.dotShapeCounts[{16, 16, 32, 1, "bf16", "bf16", "f32",
+                                 "ieee"}] = 1;
+  shell.workload.loadOperations = 2;
+  shell.workload.loadBytes = 2048;
+  shell.workload.storeBytes = 512;
+  StagePartition partition;
+  partition.stages.push_back(shell);
+  auto table = StageCostEvaluator().evaluate(partition, hw, false);
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  const auto &r = table->stages.front().implementations.front().resources;
+  EXPECT_DOUBLE_EQ(r.gridStrideStartup, 0);
+  EXPECT_DOUBLE_EQ(r.dot, 150);
+  EXPECT_NEAR(r.load, 2 * hw.simd.loadOperationSetupCycles / 4 +
+                          2048 / hw.simd.loadBytesPerCycle,
+              1e-6);
+}
+
+TEST(IndirectLoad, NonpositiveElementExtrapolationRelinquishesTraffic) {
+  auto hw = gridProfile();
+  hw.simt.indirectLoadSystemCyclesByElements = {{32, 200}, {128, 100}};
+  hw.simt.indirectLoadStartupSystemCyclesByWarpInstructions = {{4, 10}};
+  for (int64_t elements : {128, 224, 2048}) {
+    LogicalStage stage;
+    stage.id = "gather";
+    stage.costModelKind = StageCostModelKind::IndirectGatherMemory;
+    stage.features.hasIndirectMemory = true;
+    stage.simdLegal = false;
+    stage.simtLegal = true;
+    stage.legalSimtFactors = {1};
+    auto &w = stage.workload;
+    w.loadBytes = w.indirectLoadBytes = 4 * elements;
+    w.loadOperations = 1;
+    w.loadWarpInstructions = w.indirectLoadTransactions = elements / 32;
+    w.indirectLoadCounts[{4 * elements, elements}] = 1;
+    StagePartition partition;
+    partition.stages.push_back(stage);
+    auto table = StageCostEvaluator().evaluate(partition, hw, false);
+    if (!table)
+      FAIL() << llvm::toString(table.takeError());
+    const auto &r = table->stages.front().implementations.front().resources;
+    const bool fallback = elements > 128;
+    EXPECT_EQ(r.indirectMemoryAnalyticalFallback, fallback);
+    EXPECT_DOUBLE_EQ(r.indirectLoadGroup, fallback ? 0 : 100);
+    EXPECT_DOUBLE_EQ(r.indirectLoadGroupStartup, fallback ? 0 : 10);
+    EXPECT_DOUBLE_EQ(r.load, fallback ? w.loadWarpInstructions /
+                                           hw.simt.loadWarpInstructionsPerCycle
+                                     : 0);
+  }
+}
+
+StageCostTable singleStageTable(StageMode mode) {
+  StageCostTable table;
+  table.logicalProgramCountHint = table.physicalCoreCountHint = 1;
+  auto &stage = table.stages.emplace_back();
+  stage.id = "body";
+  auto &cost = stage.implementations.emplace_back();
+  cost.implementation.mode = mode;
+  cost.totalCycles = 100;
+  return table;
+}
+
+TEST(GridStrideDot, CompositionPaysOneStartupAndOneBodyPerSourceTrip) {
+  for (int64_t trips : {1, 2, 4}) {
+    auto table = singleStageTable(StageMode::SIMT);
+    const int64_t factor = trips == 2 ? 2 : 1;
+    table.logicalProgramCountHint = factor;
+    auto &shell = table.stages.front();
+    shell.model = "independent_pipelined_loop";
+    shell.features.isGridStrideLoopShell = true;
+    shell.iterationCount = trips;
+    shell.implementations.front().implementation.superblockFactor = factor;
+    auto gather = shell;
+    gather.id = "gather";
+    gather.model = "partial_continuous_tile_memory";
+    gather.features.isGridStrideLoopShell = false;
+    gather.features.insideGridStrideLoopBody = true;
+    gather.enclosingLoopStages = {shell.id};
+    auto dot = gather;
+    gather.workload.indirectLoadCounts[{512, 256}] = 1;
+    dot.id = "dot";
+    dot.model = "tiny_cube_roofline";
+    dot.features.hasDot = true;
+    dot.workload.dotFlops = 8192;
+    table.stages.push_back(gather);
+    table.stages.push_back(dot);
+    table.simtGridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry
+        [factor][8][8192] = 7;
+    table.simtGridStrideIndirectDotCompositionStartupResidualByFactorAndGeometry
+        [factor][8][8192] = 11;
+    auto routes = solveStageRoutes(table, ScopeHandoffCost{});
+    if (!routes)
+      FAIL() << llvm::toString(routes.takeError());
+    ASSERT_TRUE(routes->allSimt.legal);
+    EXPECT_DOUBLE_EQ(routes->allSimt.diagnostic<double>(
+                         "grid_stride_composition_total_residual_system_cycles"),
+                     11 + trips * 7);
+    table.stages.back().enclosingLoopStages = {"other"};
+    auto unrelated = solveStageRoutes(table, ScopeHandoffCost{});
+    if (!unrelated)
+      FAIL() << llvm::toString(unrelated.takeError());
+    ASSERT_TRUE(unrelated->allSimt.legal);
+    EXPECT_FALSE(unrelated->allSimt.diagnostic<bool>(
+        "grid_stride_indirect_dot_composition_residual_applied"));
+  }
+}
+
+TEST(ContiguousOwnership, LoopedWaveReplacesRecurrenceTarget) {
+  auto table = singleStageTable(StageMode::SIMD);
+  auto &stage = table.stages.front();
+  stage.model = "rowwise_reduction";
+  stage.iterationCount = 4;
+  stage.features.hasLoop = stage.features.hasReduction = true;
+  stage.features.hasLoopCarriedDataDependency = true;
+  stage.features.parallelRecurrenceGroupCount = 1;
+  stage.workload.reductionGeometryCounts[{1, 128, 32}] = 1;
+  auto &cost = stage.implementations.front();
+  cost.resources.contiguousMemoryClaimed = true;
+  cost.contiguousMemoryStageCycles = 80;
+  auto &op = cost.contiguousOps.emplace_back();
+  op.bytes = op.blockBytes = 512;
+  auto &fit = table.simdSingleResultReduction;
+  fit.enabled = true;
+  fit.minimumIterations = fit.maximumIterations = 4;
+  fit.minimumPrograms = fit.maximumPrograms = 1;
+  fit.minimumExtent = fit.maximumExtent = 128;
+  fit.iterationCycles = 100;
+  auto original = solveStageRoutes(table, ScopeHandoffCost{});
+  if (!original)
+    FAIL() << llvm::toString(original.takeError());
+  const std::string key = "simd_single_result_row_reduction_recurrence_";
+  ASSERT_TRUE(original->allSimd.diagnostic<bool>(key + "completion_applied"));
+  table.contiguousMemoryParameters =
+      std::make_shared<ContiguousMemoryParameters>();
+  auto routes = solveStageRoutes(table, ScopeHandoffCost{});
+  if (!routes)
+    FAIL() << llvm::toString(routes.takeError());
+  ASSERT_TRUE(routes->allSimd.legal);
+  EXPECT_FALSE(routes->allSimd.diagnostic<bool>(key + "completion_applied"));
+  EXPECT_DOUBLE_EQ(routes->allSimd.diagnostic<double>(
+                       key + "adjustment_system_cycles"),
+                   0);
+}
+
+TEST(ContiguousOwnership, ScanReportsOnlySurvivingAdjustment) {
+  auto table = singleStageTable(StageMode::SIMT);
+  auto &stage = table.stages.front();
+  stage.model = "prefix_scan";
+  stage.features.hasPrefixScan = true;
+  stage.workload.prefixScanCounts[
+      {16, 8, 1, 1, false, "minmax", "f32", 2, 1, 32, {8, 16}, "max", true}] =
+      1;
+  auto &cost = stage.implementations.front();
+  cost.resources.contiguousMemoryClaimed = true;
+  auto &op = cost.contiguousOps.emplace_back();
+  op.bytes = op.blockBytes = 512;
+  table.contiguousMemoryParameters =
+      std::make_shared<ContiguousMemoryParameters>();
+  auto &fit = table.routeCompletions.multiSequenceMinmaxScan;
+  fit.enabled = true;
+  fit.minimumIndependentSequences = fit.maximumIndependentSequences = 8;
+  fit.minimumExtent = fit.maximumExtent = 16;
+  fit.baseReductionSystemCycles = fit.maximumReductionSystemCycles = 30;
+  for (double memory : {100.0, 90.0}) {
+    cost.contiguousMemoryStageCycles = memory;
+    auto routes = solveStageRoutes(table, ScopeHandoffCost{});
+    if (!routes)
+      FAIL() << llvm::toString(routes.takeError());
+    ASSERT_TRUE(routes->allSimt.legal);
+    const auto &plan = routes->allSimt;
+    EXPECT_EQ(plan.diagnostic<bool>(
+                  "simt_multi_sequence_minmax_scan_completion_applied"),
+              memory < 100);
+    EXPECT_NEAR(plan.diagnostic<double>(
+                    "simt_multi_sequence_minmax_scan_adjustment_system_cycles"),
+                memory - 100, 1e-9);
+  }
 }
 
 } // namespace

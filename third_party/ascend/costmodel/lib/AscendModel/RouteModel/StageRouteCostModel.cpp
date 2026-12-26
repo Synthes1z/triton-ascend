@@ -2942,6 +2942,19 @@ static void applyContiguousMemorySchedule(StageRoutePlan &plan,
     }
     plan.logicalStageCycles[idx] = newStage;
     plan.totalCycles = std::max(0.0, plan.totalCycles - oldStage + newStage);
+    // The unique matching recurrence was priced by replacing this stage.
+    // Wave pricing rebuilds it from the implementation, dropping that target.
+    if (st.features.hasLoopCarriedDataDependency && st.features.hasReduction) {
+      const std::string base =
+          impl.mode == StageMode::SIMD
+              ? "simd_single_result_row_reduction_recurrence_"
+              : "simt_single_result_row_reduction_recurrence_";
+      if (plan.diagnostic<bool>(base + "completion_applied")) {
+        plan.diagnostic<bool>(base + "completion_applied") = false;
+        plan.diagnostic<double>(base + "adjustment_system_cycles") = 0.0;
+        plan.diagnostic<double>(base + "target_system_cycles") = 0.0;
+      }
+    }
     ++contigRuns;
     contigTotalCycles += eval.totalCycles;
   }
@@ -4075,9 +4088,19 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       hasGridStrideLoop) {
     double indirectWarpInstructions = 0.0;
     double dotFlops = 0.0;
+    const LogicalStageCost *sourceBody = nullptr;
+    bool commonBody = true;
     for (const LogicalStageCost &stage : costTable.stages) {
       if (!stage.features.insideGridStrideLoopBody)
         continue;
+      if (stage.workload.dotFlops > 0.0 ||
+          !stage.workload.indirectLoadCounts.empty()) {
+        if (!sourceBody)
+          sourceBody = &stage;
+        else if (stage.enclosingLoopStages != sourceBody->enclosingLoopStages ||
+                 stage.iterationCount != sourceBody->iterationCount)
+          commonBody = false;
+      }
       for (const auto &[shape, count] : stage.workload.indirectLoadCounts) {
         if (!std::isfinite(count) || count < 0.0 || shape.second <= 0)
           continue;
@@ -4113,7 +4136,13 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     const auto startupFactor = startupSurfaces.find(compositionFactor);
     std::optional<double> bodyResidual;
     std::optional<double> startupResidual;
-    if (indirectCount && dotFlopCount && *indirectCount > 0 &&
+    // SIMT surfaces are per source trip at the selected factor. Q is already
+    // expanded on each split stage, independently of parent slots.
+    const int64_t executions =
+        plan.candidate == StageKernelRouteKind::AllSIMD
+            ? programsPerSchedulingSlot
+            : (sourceBody && commonBody ? sourceBody->iterationCount : 0);
+    if (executions > 0 && indirectCount && dotFlopCount && *indirectCount > 0 &&
         *dotFlopCount > 0) {
       if (bodyFactor != bodySurfaces.end())
         bodyResidual = interpolateBoundedCompositionSurface(
@@ -4126,7 +4155,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     const double startup = startupResidual.value_or(0.0);
     if (std::abs(body) > 1.0e-12 || std::abs(startup) > 1.0e-12) {
       const double totalResidual =
-          startup + static_cast<double>(programsPerSchedulingSlot) * body;
+          startup + static_cast<double>(executions) * body;
       setDiagnostics(
           plan,
           {{"grid_stride_indirect_dot_composition_residual_applied", true},
@@ -4478,6 +4507,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
                  {"simd_large_sequence_minmax_scan_evidence", fit.evidence}});
     }
   }
+  std::optional<StageRoutePlan> beforeScanCompletion;
   // A straight-line SIMT min/max scan lowers all independent sequences into one
   // helper.
   if (plan.candidate == StageKernelRouteKind::AllSIMT && factor == 1 &&
@@ -4537,6 +4567,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
               target;
         }
       }
+      // Contiguous repricing can discard part or all of the scaled stages.
+      // Keep a baseline only for this fit, including the unscaled handoffs.
+      if (costTable.contiguousMemoryParameters)
+        beforeScanCompletion = plan;
       const double adjustment = retargetRoute(
           plan, target,
           preserveFittedScan ? std::optional<size_t>(facts.stageIndex)
@@ -4670,6 +4704,20 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   }
   applyContiguousMemorySchedule(plan, costTable, logicalPrograms,
                                 schedulingSlots);
+  if (beforeScanCompletion) {
+    applyContiguousMemorySchedule(*beforeScanCompletion, costTable,
+                                  logicalPrograms, schedulingSlots);
+    const double delta = plan.totalCycles - beforeScanCompletion->totalCycles;
+    const bool applied = std::abs(delta) > 1.0e-9;
+    plan.diagnostic<bool>("simt_multi_sequence_minmax_scan_completion_applied") =
+        applied;
+    plan.diagnostic<double>(
+        "simt_multi_sequence_minmax_scan_adjustment_system_cycles") =
+        applied ? delta : 0.0;
+    plan.diagnostic<double>(
+        "simt_multi_sequence_minmax_scan_reduction_system_cycles") =
+        applied ? std::max(0.0, -delta) : 0.0;
+  }
   return true;
 }
 
