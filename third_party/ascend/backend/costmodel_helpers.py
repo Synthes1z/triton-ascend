@@ -107,8 +107,11 @@ def _auto_simt_asset_hash(path: str, default_name: str) -> str:
     except (TypeError, ValueError, UnicodeError):
         profile = {}
     for key, label in [("microbenchmark_profile", b"shared-microbenchmark"),
-                       ("indirect_memory_profile", b"indirect-memory"), ("reduction_profile", b"reduction-profile"),
-                       ("prefixscan_profile", b"prefixscan-profile")]:
+                       ("indirect_memory_profile", b"indirect-memory"),
+                       ("contiguous_memory_profile", b"contiguous-memory"),
+                       ("reduction_profile", b"reduction-profile"),
+                       ("prefixscan_profile", b"prefixscan-profile"),
+                       ("bitwise_scan_profile", b"bitwise-scan-profile")]:
         reference = profile.get(key) if isinstance(profile, dict) else None
         if reference is None:
             continue
@@ -306,7 +309,7 @@ def _private_stack_dependent_load_group_cycles(arch):
     profile_path = _costmodel_profiles_dir() / "microbench" / "ascend_950pr_v1.json"
     try:
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
-        metric = profile["metrics"]["simt.private_stack.dependent_access.system_cycles"]
+        metric = profile["measurements"]["simt.private_stack.dependent_access.system_cycles"]
         return max(0.0, float(metric["value"]))
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
         return 0.0
@@ -394,7 +397,7 @@ def _is_triangular_recurrence_stage_model(stage_model):
 
 
 def _select_backend_resource_aware_factor(report, factor_resources, selected_factor, num_warps=1,
-                                          private_load_group_cycles=0.0):
+                                          private_load_group_cycles=0.0, allow_mixed=True):
     """Reject SuperBlock factors that cross a backend allocation cliff.
 
     The StageCostModel runs before register allocation, so it cannot know that
@@ -413,20 +416,23 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
     routes = stage_model.get("all_simt_factor_routes", {})
     triangular_recurrence = _is_triangular_recurrence_stage_model(stage_model)
     legal_scores = {}
+    complete_scores = {}
     routes_by_factor = {}
     for factor_text, route in routes.items():
         try:
             factor = int(factor_text)
             score = float(route["total_system_cycles"])
+            complete_score = float(route.get("complete_kernel_system_cycles", score))
         except (KeyError, TypeError, ValueError):
             continue
         if route.get("legal", False) and factor in factor_resources:
             legal_scores[factor] = score
+            complete_scores[factor] = complete_score
             routes_by_factor[factor] = route
     if not legal_scores:
         return int(selected_factor), {}, report
 
-    adjusted_scores = dict(legal_scores)
+    adjusted_scores = dict(complete_scores)
     # Event timing includes a stable factor-2 completion envelope that is not
     # present in the pre-allocation Stage score.  This is a hardware-level
     # calibration from the independent eight-shape solve_tril sweep; it is
@@ -598,6 +604,8 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
         "factor_efficiency_adjustments": factor_efficiency_adjustments,
         "base_stage_model_scores": {str(factor): legal_scores[factor]
                                     for factor in ordered_factors},
+        "base_complete_kernel_scores": {str(factor): complete_scores[factor]
+                                        for factor in ordered_factors},
         "backend_adjusted_scores": {str(factor): adjusted_scores[factor]
                                     for factor in ordered_factors},
         "private_stack_load_charges":
@@ -629,17 +637,28 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                 top_key = ("logical_programs_per_scheduling_slot"
                            if key == "runtime_logical_programs_per_scheduling_slot" else key)
                 report_data[top_key] = chosen_route[key]
-        chosen_score = adjusted_scores[chosen]
+        private_stack_charge = (private_load_charges[chosen]["system_cycles"]
+                                if chosen in private_load_charges else 0.0)
+        chosen_score = legal_scores[chosen] + private_stack_charge
+        chosen_complete_score = adjusted_scores[chosen]
         candidate_costs = report_data.get("candidate_costs")
         if isinstance(candidate_costs, dict):
             candidate_costs["all_simt_only"] = chosen_score
+        candidate_elapsed_costs = report_data.get("candidate_elapsed_costs")
+        if isinstance(candidate_elapsed_costs, dict):
+            candidate_elapsed_costs["all_simt_only"] = chosen_complete_score
+        complete_candidate_costs = (candidate_elapsed_costs
+                                    if isinstance(candidate_elapsed_costs, dict) else candidate_costs)
+        if isinstance(complete_candidate_costs, dict):
             selectable = report_data.get("selectable_candidates", [])
             if not isinstance(selectable, list) or not selectable:
                 selectable = ["all_simt_only"]
             post_backend_scores = {}
             for candidate in selectable:
+                if candidate == "mixed_simd_simt" and not allow_mixed:
+                    continue
                 try:
-                    score = float(candidate_costs[candidate])
+                    score = float(complete_candidate_costs[candidate])
                 except (KeyError, TypeError, ValueError):
                     continue
                 if math.isfinite(score) and score >= 0.0:
@@ -666,6 +685,19 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
             elapsed["pre_backend_base_selection_score"] = legal_scores[chosen]
             elapsed["base_selection_score"] = chosen_score
             elapsed["superblock_factor"] = chosen
+            for key in ("effective_kernel_launch_system_cycles", "global_load_completion_system_cycles",
+                        "first_dispatch_system_cycles", "last_parent_start_offset_system_cycles",
+                        "critical_parent_start_offset_system_cycles", "critical_parent_body_adjustment_system_cycles",
+                        "scalar_prologue_system_cycles", "scalar_epilogue_system_cycles", "scalar_boundary_model",
+                        "task_response_system_cycles", "parent_body_pressure_system_cycles",
+                        "runtime_argument_setup_system_cycles", "runtime_physical_program_count",
+                        "runtime_scheduling_slot_count"):
+                if key in chosen_route:
+                    elapsed[key] = chosen_route[key]
+            if "kernel_launch_execution_domain" in chosen_route:
+                elapsed["launch_execution_domain"] = chosen_route["kernel_launch_execution_domain"]
+            if "complete_fixed_system_cycles" in chosen_route:
+                elapsed["fixed_system_cycles"] = chosen_route["complete_fixed_system_cycles"]
             if chosen in private_load_charges:
                 elapsed["backend_private_stack_load_system_cycles"] = (private_load_charges[chosen]["system_cycles"])
             fixed = float(elapsed.get("fixed_system_cycles", 0.0))
@@ -695,8 +727,12 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                 elapsed["predicted_system_counter_cycles"] = structural_elapsed
                 elapsed["predicted_microseconds"] = structural_elapsed / max(1.0, frequency)
             else:
-                elapsed["predicted_system_counter_cycles"] = fixed + chosen_score
-                elapsed["predicted_microseconds"] = (fixed + chosen_score) / max(1.0, frequency)
+                # Older reports supply only the stage cost and a separate boundary.
+                total = chosen_complete_score
+                if "complete_kernel_system_cycles" not in chosen_route:
+                    total += fixed
+                elapsed["predicted_system_counter_cycles"] = total
+                elapsed["predicted_microseconds"] = total / max(1.0, frequency)
     updated_report = json.dumps(report_data, sort_keys=True, separators=(",", ":"))
     return chosen, feedback, updated_report
 
@@ -751,11 +787,11 @@ def _attach_backend_cross_route_feedback(metadata, feedback, adjusted_report=Non
         adjusted_data = json.loads(adjusted_report) if adjusted_report else report_data
     except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
         return
-    candidate_costs = report_data.get("candidate_costs")
-    adjusted_costs = adjusted_data.get("candidate_costs", {})
-    if isinstance(candidate_costs, dict) and isinstance(adjusted_costs, dict):
-        if "all_simt_only" in adjusted_costs:
-            candidate_costs["all_simt_only"] = adjusted_costs["all_simt_only"]
+    for key in ("candidate_costs", "candidate_elapsed_costs"):
+        costs = report_data.get(key)
+        adjusted_costs = adjusted_data.get(key)
+        if isinstance(costs, dict) and isinstance(adjusted_costs, dict) and "all_simt_only" in adjusted_costs:
+            costs["all_simt_only"] = adjusted_costs["all_simt_only"]
     selected_candidate = feedback.get("post_backend_selected_candidate",
                                       report_data.get("effective_decision_kind"))
     report_data["backend_resource_feedback"] = feedback
@@ -767,6 +803,7 @@ def _attach_backend_cross_route_feedback(metadata, feedback, adjusted_report=Non
     report_data["selection_source"] = "stage_cost_model_with_backend_resource_feedback"
     report_data["application_reason"] = "backend_resource_cross_route_reselection"
 
+    selected_route = ((report_data.get("stage_model") or {}).get("routes") or {}).get(selected_candidate)
     # Select the elapsed prediction belonging to the rerouted candidate.  The
     # native report stores the candidate resource and elapsed totals for every
     # route, while ``selected_route_elapsed_prediction`` is a single selected
@@ -793,11 +830,26 @@ def _attach_backend_cross_route_feedback(metadata, feedback, adjusted_report=Non
             })
             if selected_candidate == "all_simd":
                 prediction["superblock_factor"] = 1
+            # An illegal fallback can have a diagnostic cost but no usable
+            # Event estimate. Keep the original Event intact in that case.
+            event = prediction.get("event_elapsed_prediction")
+            selectable = report_data.get("selectable_candidates")
+            if (isinstance(event, dict) and event.get("applied")
+                    and (not isinstance(selected_route, dict) or selected_route.get("legal", True))
+                    and (selectable is None or selected_candidate in selectable)):
+                floor = float(event.get("completion_floor_system_cycles") or 0.0)
+                old_base = float(event.get("base_prediction_system_counter_cycles") or 0.0)
+                old_cycles = float(event.get("predicted_system_counter_cycles") or 0.0)
+                # Native exact completion intervals can be below their base.
+                # Preserve those and avoid recalibrating a fresh native Event.
+                event["base_prediction_system_counter_cycles"] = elapsed_total
+                if old_base != elapsed_total and not (old_cycles == floor and old_base > floor):
+                    event["predicted_system_counter_cycles"] = max(elapsed_total, floor)
+                    event["predicted_microseconds"] = max(elapsed_total, floor) / max(1.0, frequency)
             report_data["selected_route_elapsed_prediction"] = prediction
         except (TypeError, ValueError, ZeroDivisionError):
             pass
 
-    selected_route = ((report_data.get("stage_model") or {}).get("routes") or {}).get(selected_candidate)
     if isinstance(selected_route, dict):
         report_data["selected_superblock_factor"] = int(selected_route.get("route_superblock_factor", 1) or 1)
         report_data["effective_runtime_factor"] = int(
@@ -935,9 +987,9 @@ def _selected_npuir_superblock_factor(metadata, opt) -> int:
         # scope itself and restored only in its outlined SIMT module.
         selected = 1
     elif effective == "all_simt_only":
-        selected = metadata.get("auto_simt_superblock_factor", opt.superblock_factor)
+        selected = metadata.get("auto_simt_superblock_factor", getattr(opt, "superblock_factor", None))
     else:
-        selected = opt.superblock_factor
+        selected = getattr(opt, "superblock_factor", None)
     return max(1, int(selected or 1))
 
 
@@ -963,9 +1015,8 @@ def _can_materialize_scope_superblock(metadata, opt, whole_kernel_materializable
     NPUIR batches F logical programs around that scope after bufferization,
     while the process-wide V1 factor remains one.
     """
-    del metadata
     return bool(whole_kernel_materializable and getattr(opt, "compile_on_910_95", False)
-                and int(getattr(opt, "num_warps", 0) or 0) > 0)
+                and int(metadata.get("num_warps", getattr(opt, "num_warps", 0)) or 0) > 0)
 
 
 def _publish_route_transform_capability(metadata, opt) -> str:
@@ -977,7 +1028,7 @@ def _publish_route_transform_capability(metadata, opt) -> str:
     same transformed TTIR.
     """
     target_supported = bool(getattr(opt, "compile_on_910_95", False))
-    num_warps = max(1, int(getattr(opt, "num_warps", 1) or 1))
+    num_warps = max(1, int(metadata.get("num_warps", getattr(opt, "num_warps", 1)) or 1))
     v1_enabled = bool(metadata.get("auto_blockify_v1_enabled", False))
     v1_materializable = target_supported and v1_enabled
 
@@ -995,14 +1046,9 @@ def _publish_route_transform_capability(metadata, opt) -> str:
     if not legal_factors:
         legal_factors = [1]
 
-    rejected_whole_kernel_factors = {
-        int(factor)
-        for factor in metadata.get("backend_rejected_whole_kernel_factors", [])
-        if str(factor).isdigit()
-    }
-    whole_kernel_superblock_factors = (
-        [factor for factor in legal_factors
-         if factor not in rejected_whole_kernel_factors] if v1_materializable else [1]) or [1]
+    # Keep rejected factors estimable for forced runs. The backend selector
+    # excludes allocation cliffs from Auto after resource probing.
+    whole_kernel_superblock_factors = legal_factors if v1_materializable else [1]
     superblock_factors = ([factor for factor in legal_factors
                            if factor in current_scope_factors] if v1_materializable else [1]) or [1]
     coalesce_factor = max(1, int(metadata.get("ttir_layout_coalesce_factor", 1) or 1))
@@ -1104,7 +1150,7 @@ def _publish_route_transform_capability(metadata, opt) -> str:
     return capability_json
 
 
-def _run_cpp_simd_simt_selection_pass(mod, selection_mode, profile, opt,
+def _run_cpp_simd_simt_selection_pass(mod, selection_mode, profile, opt, num_warps,
                                       whole_kernel_materializable, scope_materializable,
                                       whole_kernel_factors, scope_factors, logical_program_count,
                                       analysis_path, capability_json, report_path):
@@ -1116,7 +1162,7 @@ def _run_cpp_simd_simt_selection_pass(mod, selection_mode, profile, opt,
         selection_mode,
         profile,
         str(opt.arch),
-        int(opt.num_warps),
+        num_warps,
         bool(opt.compile_on_910_95),
         whole_kernel_materializable,
         scope_materializable,
@@ -1165,10 +1211,11 @@ def _force_auto_pure_route_candidate(probe_report, capability_json):
 
 def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "") -> str:
     """Run native selection/materialization; Python only schedules the passes."""
-    mode = opt.auto_simt_scope_mode
+    mode = getattr(opt, "auto_simt_scope_mode", "off")
     if mode == "off" or metadata.get("compile_mode") != "simd_simt":
         return "backend_default"
 
+    num_warps = int(metadata.get("num_warps", opt.num_warps))
     profile = opt.auto_simt_model_profile or str(_costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
@@ -1197,17 +1244,17 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
         # legal all-SIMD/all-SIMT candidate for the real materialization pass.
         if mode == "auto":
             _run_cpp_simd_simt_selection_pass(
-                mod, "report", profile, opt, whole_kernel_superblock_materializable,
+                mod, "report", profile, opt, num_warps, whole_kernel_superblock_materializable,
                 scope_superblock_materializable, whole_kernel_factors, scope_factors,
                 capability.get("logical_program_count_hint", 0), analysis_path, capability_json, "")
             probe_report = ascend.ir.get_string_attr(mod, "ascend.simt_costmodel.report_json")
             capability_json = _force_auto_pure_route_candidate(probe_report, capability_json)
 
         _run_cpp_simd_simt_selection_pass(
-            mod, mode, profile, opt, whole_kernel_superblock_materializable,
+            mod, mode, profile, opt, num_warps, whole_kernel_superblock_materializable,
             scope_superblock_materializable, whole_kernel_factors, scope_factors,
             capability.get("logical_program_count_hint", 0), analysis_path,
-            capability_json, str(opt.auto_simt_scope_dump))
+            capability_json, str(getattr(opt, "auto_simt_scope_dump", "")))
 
     report = ascend.ir.get_string_attr(mod, "ascend.simt_costmodel.report_json")
     effective = ascend.ir.get_string_attr(mod, "ascend.simt_costmodel.effective")
@@ -1217,11 +1264,9 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
         superblock_factor = 1
     if not report or effective not in {"all_simd", "all_simt_only", "mixed_simd_simt", "backend_default"}:
         raise RuntimeError("invalid native SIMD/SIMT costmodel result")
-    _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, int(opt.num_warps))
+    _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, num_warps)
     # Auto is restricted to whole-kernel routes.  Keep this fact available to
     # the backend resource-feedback stage so an older native extension cannot
     # request a mixed cross-route rerun after the pure route was selected.
     metadata["auto_simt_disallow_mixed"] = mode == "auto"
     return effective
-
-

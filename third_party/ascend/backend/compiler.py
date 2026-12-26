@@ -2418,7 +2418,7 @@ def ttir_to_npubin(mod, metadata, opt):
             if opt.simt_optimization_mode != 0000000:
                 _compile_option_list += [f"--simt-optimization-mode={opt.simt_optimization_mode}"]
             context = getattr(opt, "block_compile_context", None)
-            stack = context[3] if context is not None else get_simt_stack_limit()
+            stack = context[3] if context is not None and context[3] is not None else get_simt_stack_limit()
             _compile_option_list += [f"--simt-stack-limit={stack}"]
             if opt.shared_mem_dynamic_size is not None:
                 _compile_option_list += [f"--shared-mem-dynamic-size={opt.shared_mem_dynamic_size}"]
@@ -2509,7 +2509,8 @@ def ttir_to_npubin(mod, metadata, opt):
 
             chosen_factor, feedback, updated_report = _select_backend_resource_aware_factor(
                 metadata.get("auto_simt_scope_report", ""), factor_resources, selected_factor, num_warps=num_warps,
-                private_load_group_cycles=_private_stack_dependent_load_group_cycles(opt.arch))
+                private_load_group_cycles=_private_stack_dependent_load_group_cycles(opt.arch),
+                allow_mixed=not metadata.get("auto_simt_disallow_mixed", False))
             if chosen_factor not in compiled:
                 if selected_factor in compiled:
                     chosen_factor = selected_factor
