@@ -680,6 +680,8 @@ struct HardwareProfile {
   /// to false on cached profiles so missing or unverified targets
   /// conservatively keep legacy transpose pricing.
   bool simdCubeDotRhsTransposeAbsorptionVerified = false;
+  /// Derived from the execution-domain launch timing for this invocation.
+  bool hasAicParentPressure = false;
   StageModeProfile simd;
   StageModeProfile simt;
   ScopeHandoffCost scopeHandoff;
