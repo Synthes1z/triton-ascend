@@ -1454,6 +1454,42 @@ static void mapCompositeDotPaths(StageWorkload &work,
   }
 }
 
+// The legacy single-point startup was fitted before AIC parent pressure.
+// Restrict the replacement to the measured direct FP16 shell. Gather inputs
+// can be owned by a different stage, so inspect the complete partition.
+static const LogicalStage *
+findDirectGridDot(const StagePartition &partition, const HardwareProfile &hw) {
+  if (!hw.hasAicParentPressure || hw.target != "Ascend950PR/dav-c310" ||
+      !hw.simd.gridStrideDotCyclesByFlops.count(8192) ||
+      !hw.simd.gridStrideDotStartupCyclesByFlops.count(8192))
+    return nullptr;
+  const LogicalStage *dot = nullptr;
+  for (const LogicalStage &stage : partition.stages) {
+    const auto &f = stage.features;
+    const auto &w = stage.workload;
+    if (f.hasIndirectMemory || w.indirectLoadBytes || w.indirectStoreBytes ||
+        w.indirectLoadTransactions || w.indirectStoreTransactions ||
+        f.hasAtomicMemory || f.hasLoopCarriedDataDependency)
+      return nullptr;
+    if (!f.hasDot)
+      continue;
+    if (dot || stage.costModelKind != StageCostModelKind::TinyCubeRoofline ||
+        !f.isGridStrideLoopShell || !f.insideAutoBlockifyV1Loop ||
+        !f.hasLoop || !f.hasContiguousMemory || !permitsSimdOverlap(stage) ||
+        stage.iterationCount < 1 || f.unknownTripCountLoopCount ||
+        f.upperBoundLoopCount || f.synchronizationCount ||
+        f.conditionalBranchCount || f.hasReduction ||
+        f.hasPrefixScan || w.loadOperations != 1 || w.storeOperations != 1 ||
+        w.loadBytes != 512 || w.storeBytes != 1024 || w.dotOperations != 1 ||
+        w.dotFlopCounts.size() != 1 || !w.dotFlopCounts.count(8192) ||
+        w.dotShapeCounts.size() != 1 ||
+        !w.dotShapeCounts.count({16, 16, 16, 1, "f16", "f16", "f32", "ieee"}))
+      return nullptr;
+    dot = &stage;
+  }
+  return dot;
+}
+
 // v3.1 warp-shape-aware SIMT 1D scan cost.  The ScanOpToLLVM lowering has
 // three structural regimes (single-warp fast path / cross-warp Sklansky merge
 // / general path) keyed off N and the kernel warp count; the segment cost
@@ -1467,7 +1503,8 @@ static std::optional<StageResourceCycles> mapWorkload(
     const HardwareProfile *hardwareProfile = nullptr,
     std::vector<ContiguousOpDesc> *outContiguousOps = nullptr,
     bool allowContiguousModel = true,
-    const SimdInterleavedStorePairOps *interleavedStorePairs = nullptr) {
+    const SimdInterleavedStorePairOps *interleavedStorePairs = nullptr,
+    bool directGridDot = false) {
   StageResourceCycles resources;
   resources.fittedReductionLatency = calibratedReduction.value_or(0.0);
   // Accesses priced by the closed-form strided-direct mechanism.  The masked
@@ -2360,7 +2397,12 @@ static std::optional<StageResourceCycles> mapWorkload(
       const bool amortizeLoopTransferSetup =
           stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
           stage.iterationCount > 1;
-      if (amortizeLoopTransferSetup)
+      if (directGridDot) {
+        // One setup per transfer stream on its own pipe. The cube can
+        // overlap it, so amortize before taking the per-iteration maximum.
+        resources.load += loadSetup / iterations(stage);
+        resources.store += storeSetup / iterations(stage);
+      } else if (amortizeLoopTransferSetup)
         resources.setup += loadSetup + storeSetup;
       else if (amortizeAdditionalRowwiseLoadSetups) {
         resources.setup +=
@@ -2928,7 +2970,7 @@ static std::optional<StageResourceCycles> mapWorkload(
         if (count <= 0.0 || bodyCurve.empty())
           continue;
         dynamicDot += count * interpolateOperationCost(bodyCurve, flops);
-        if (!startupCurve.empty())
+        if (!directGridDot && !startupCurve.empty())
           dynamicStartup = std::max(
               dynamicStartup, interpolateEnvelopeCost(startupCurve, flops));
         matchedOperations += count;
@@ -4708,6 +4750,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
   const SimdInterleavedStorePairOps interleavedStorePairs =
       collectSimdInterleavedStorePairOps(partition);
   table.contiguousMemoryParameters = profile.contiguousMemoryParameters;
+  const LogicalStage *directGridDot = findDirectGridDot(partition, profile);
   const bool kernelHasSpecializedNonContigStage =
       llvm::any_of(partition.stages, [](const LogicalStage &st) {
         if (st.features.hasIndirectMemory || st.features.hasDot ||
@@ -4827,12 +4870,14 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           !(kernelHasSpecializedNonContigStage && !stage.features.hasLoop &&
             stage.iterationCount <= 1 &&
             (stage.workload.loadBytes + stage.workload.storeBytes) <= 4096.0);
+      const bool priceDirectGridDot =
+          implementation.mode == StageMode::SIMD && &stage == directGridDot;
       std::optional<StageResourceCycles> resources = mapWorkload(
           executionStage, modeProfile, implementation.mode,
           implementation.superblockFactor,
           implementation.mode == StageMode::SIMT && !implementation.localScope,
           std::nullopt, fitted, &profile, &claimedContiguousOps,
-          allowContiguousForStage, &interleavedStorePairs);
+          allowContiguousForStage, &interleavedStorePairs, priceDirectGridDot);
       if (!resources)
         continue;
       auto mapping =
@@ -4937,6 +4982,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence = "matched_ab_indirect_memory_increment";
       if (resources->dotPhysicalResourceFormulaApplied)
         cost.formulaEvidence += "+physical_tile_resource_formula";
+      if (priceDirectGridDot)
+        cost.formulaEvidence += "+direct_grid_dot_aic_launch_amortized_setup";
       if (resources->indirectMemoryAnalyticalFallback &&
           cost.formulaEvidence.find(
               "analytical_indirect_memory_resource_fallback") ==

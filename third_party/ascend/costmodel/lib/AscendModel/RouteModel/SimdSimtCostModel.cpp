@@ -4930,6 +4930,12 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     subwarpIndirectCompositeOwner.reset();
 
   HardwareProfile hardwareProfile = profile.hardware;
+  const auto &launchCosts = profile.kernelTiming.launchCostByExecutionDomain;
+  const auto aicLaunch = launchCosts.find(kAicLaunchDomain.str());
+  hardwareProfile.hasAicParentPressure =
+      aicLaunch != launchCosts.end() &&
+      aicLaunch->second.parentBodyPressure > 0.0 &&
+      physicalAiCoreCountHint > 1 && logicalProgramCountHint > 1;
   if (hardwareProfile.simd.dotPhysicalResourceTarget != options.actualTarget)
     hardwareProfile.simd.dotPhysicalResourceFormula.reset();
   // Non-empty targets were already validated against
