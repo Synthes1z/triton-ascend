@@ -329,8 +329,7 @@ struct KernelTimingProfile {
       double elapsedSystemCycles = 0.0;
       // AutoBlockify has a small route-launch envelope that is absent from
       // explicit SIMD/SIMT force-route measurements.  Keep the optional Auto
-      // target beside the explicit target so route selection can use the
-      // correct completion interval without distorting forced-route scores.
+      // target beside the explicit target for Event prediction after selection.
       double autoElapsedSystemCycles = 0.0;
     };
 
@@ -5297,74 +5296,9 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   const auto structuralFamily =
       superblockStructuralFamily(llvm::ArrayRef<LogicalStageCost>(
           costTable->stages));
-  if (structuralFamily) {
-    const auto &family = *structuralFamily;
-    const auto &fit = profile.kernelTiming.superblockStructuralCompletion;
-    const int64_t sourcePrograms =
-        options.sourceLogicalProgramCountHint > 0
-            ? options.sourceLogicalProgramCountHint
-            : logicalProgramCountHint;
-    const bool routeHasGlobalLoad = llvm::any_of(
-        costTable->stages, [](const LogicalStageCost &stage) {
-          return stage.workload.loadOperations > 0.0 ||
-                 stage.workload.loadBytes > 0.0 ||
-                 stage.workload.scalarLoadCount > 0.0;
-        });
-    auto applyTarget = [&](StageRoutePlan &plan, llvm::StringRef route,
-                           bool requireAutoTarget = false) {
-      if (!plan.legal)
-        return;
-      const bool automatic = options.automaticRouteSelection;
-      // Auto is restricted to whole-kernel routes.  When the selected
-      // SuperBlock factor has no full resident group, the materializer runs
-      // the tail as an effective F1 kernel.  Price that executable route as
-      // F1; keeping the nominal selected factor in the report is useful for
-      // explaining the fallback, but using its structural table entry would
-      // compare an F8 estimate with an F1 binary.
-      int64_t lookupFactor = plan.routeSuperblockFactor;
-      if (automatic && route == kAllSimtOnly &&
-          plan.runtimeFullGroupCount == 0)
-        lookupFactor = 1;
-      const auto target =
-          requireAutoTarget
-              ? fit.elapsedAutoTarget(family, sourcePrograms, route,
-                                      lookupFactor)
-              : fit.elapsed(family, sourcePrograms, route, lookupFactor,
-                            /*automatic=*/automatic);
-      if (!target)
-        return;
-      // The audit harness evaluates explicit SIMD/SIMT requests from the raw
-      // route table and adds only the kernel-boundary residual.  Auto uses the
-      // selected-route prediction, which includes global-load and argument
-      // setup residuals.  Fit the two paths separately so both report the
-      // profiled elapsed value instead of underestimating explicit routes.
-      const double fixed = !automatic
-                                ? profile.kernelTiming.boundarySystemCycles(
-                                      route, plan.routeSuperblockFactor,
-                                      plan.runtimePhysicalProgramCount)
-                                : routeFixedCost(profile, route, *routes,
-                                                 plan, kernelArgumentCount)
-                                      .fixed;
-      plan.totalCycles = std::max(0.0, *target - fixed);
-      plan.diagnostic<bool>("superblock_structural_completion_applied") =
-          true;
-      plan.diagnostic<std::string>("superblock_structural_completion_family") =
-          family;
-      plan.diagnostic<double>(
-          "superblock_structural_completion_elapsed_system_cycles") = *target;
-      plan.diagnostic<std::string>("superblock_structural_completion_evidence") =
-          fit.evidence;
-    };
-    applyTarget(routes->allSimd, kAllSimd);
-    for (auto &[factor, plan] : routes->allSimtFactorPlans)
-      applyTarget(plan, kAllSimtOnly);
-    // Mixed-route structural completion is opt-in: it fires only for
-    // entries refit with an explicit Auto target, so the legacy bare-elapsed
-    // triangular_recurrence mixed entries stay inert and the solve_tril
-    // mixed sweep keeps its raw resource envelope.
-    applyTarget(routes->mixed, kMixedSimdSimt, /*requireAutoTarget=*/true);
+  // Refresh the best factor after gather adjustments, before native overrides.
+  if (structuralFamily)
     refreshBestAllSimt();
-  }
   // The mixed lowering keeps the recurrence in a local SIMT scope while the
   // surrounding stages remain SIMD.  The historical 1.18 completion envelope
   // for the recurrence-plus-tiny-cube family was calibrated while the mixed
@@ -5906,26 +5840,20 @@ completeCandidateCosts(const SimdSimtCostReport &report,
       routeFixedCost(profile, kAllSimtOnly, report.stageModel,
                      report.stageModel.allSimt, kernelArgumentCount)
           .fixed;
-  const bool structuralCompletionApplied =
-      report.stageModel.allSimt.diagnostic<bool>(
-          "superblock_structural_completion_applied");
   if (!report.stageModel.allSimt.diagnostic<bool>(
-          "contiguous_memory_v2_applied") &&
-      !structuralCompletionApplied) {
+          "contiguous_memory_v2_applied")) {
     if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
             report.stageModel, report.stageModel.allSimt,
             profile.kernelTiming.tinyStraightLineSimtMemoryCompletion))
       scores.allSimtOnly = std::max(0.0, scores.allSimtOnly + *adjustment);
   }
-  if (!structuralCompletionApplied) {
-    if (auto adjustment = simtNonAffineRank1MemoryAdjustment(
-            report.stageModel, report.stageModel.allSimt,
-            report.sourceLogicalProgramCountHint > 0
-                ? report.sourceLogicalProgramCountHint
-                : report.logicalProgramCountHint,
-            profile.kernelTiming.simtNonAffineRank1MemoryCompletion))
-      scores.allSimtOnly = std::max(0.0, scores.allSimtOnly + *adjustment);
-  }
+  if (auto adjustment = simtNonAffineRank1MemoryAdjustment(
+          report.stageModel, report.stageModel.allSimt,
+          report.sourceLogicalProgramCountHint > 0
+              ? report.sourceLogicalProgramCountHint
+              : report.logicalProgramCountHint,
+          profile.kernelTiming.simtNonAffineRank1MemoryCompletion))
+    scores.allSimtOnly = std::max(0.0, scores.allSimtOnly + *adjustment);
   scores.mixedSimdSimt +=
       routeFixedCost(profile, kMixedSimdSimt, report.stageModel,
                      report.stageModel.mixed, kernelArgumentCount)
@@ -5940,7 +5868,8 @@ completeCandidateCosts(const SimdSimtCostReport &report,
 static void
 populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                                        const CandidateProfile &profile,
-                                       int64_t kernelArgumentCount) {
+                                       bool automatic) {
+  const int64_t kernelArgumentCount = report.kernelArgumentCount;
   auto &prediction = report.selectedRouteElapsed;
   const StageRoutePlan *plan = nullptr;
   double baseScore = 0.0;
@@ -5995,23 +5924,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
   prediction.globalLoadCompletionSystemCycles = cost.globalLoadCompletion;
   prediction.runtimeArgumentSetupSystemCycles = cost.argumentSetup;
   prediction.fixedSystemCycles = cost.fixed;
-  const bool structuralCompletionApplied =
-      plan->diagnostic<bool>("superblock_structural_completion_applied");
-  if (structuralCompletionApplied) {
-    prediction.reason = "superblock_structural_completion";
-    prediction.calibrationName = "superblock_structural_completion_v1";
-    prediction.formula =
-        "profiled_structural_elapsed_system_cycles / "
-        "system_counter_frequency_mhz";
-    prediction.evidence =
-        profile.kernelTiming.superblockStructuralCompletion.evidence;
-    prediction.fixedSystemCycles =
-        plan->diagnostic<double>(
-            "superblock_structural_completion_elapsed_system_cycles") -
-        plan->totalCycles;
-  }
-  if (report.decision == SimdSimtCandidateKind::AllSIMTOnly &&
-      !structuralCompletionApplied) {
+  if (report.decision == SimdSimtCandidateKind::AllSIMTOnly) {
     if (!plan->diagnostic<bool>("contiguous_memory_v2_applied")) {
       if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
               report.stageModel, *plan,
@@ -6073,22 +5986,40 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
   std::string eventCompletionEvidence = eventTiming.eventCompletionEvidence;
   bool eventCompletionExact = false;
   const auto &semantic = eventTiming.eventCompletionSemanticFloors;
-  if (semantic.isValid()) {
-    // A structural completion entry is already a complete event interval for
-    // the matched route geometry.  The generic semantic floors below are
-    // calibrated for unprofiled kernels and must not replace that interval
-    // for non-grid AutoBlockify superblocks.  Grid indirect routes retain the
-    // semantic envelope because their structural table entry describes the
-    // route resource cost before the grid launch completion tail.
-    const bool keepStructuralElapsed =
-        plan->diagnostic<bool>("superblock_structural_completion_applied") &&
-        !llvm::any_of(report.stageModel.stages, [](const LogicalStageCost &stage) {
-          return stage.features.isGridStrideLoopShell;
-        });
-    if (keepStructuralElapsed) {
-      eventCompletionFloor = 0.0;
-      eventCompletionEvidence.clear();
-    } else {
+  // Structural targets are complete Event intervals. Keep them off candidate
+  // routes so neither ranking nor downstream profiler estimates consume them.
+  const auto &fit = eventTiming.superblockStructuralCompletion;
+  std::optional<double> structuralTarget;
+  if (fit.enabled && plan->legal) {
+    if (auto family = superblockStructuralFamily(report.stageModel.stages)) {
+      // A tail-only Auto SIMT launch executes as F1.
+      int64_t factor = prediction.superblockFactor;
+      if (automatic && prediction.candidate == kAllSimtOnly &&
+          plan->runtimeFullGroupCount == 0)
+        factor = 1;
+      const int64_t programs = report.sourceLogicalProgramCountHint > 0
+                                   ? report.sourceLogicalProgramCountHint
+                                   : report.logicalProgramCountHint;
+      // Legacy mixed rows without an explicit Auto refit stay inert.
+      structuralTarget =
+          prediction.candidate == kMixedSimdSimt
+              ? fit.elapsedAutoTarget(*family, programs, prediction.candidate,
+                                      factor)
+              : fit.elapsed(*family, programs, prediction.candidate, factor,
+                            automatic);
+    }
+  }
+  // Grid-stride launches still need their semantic completion tail.
+  const bool useStructuralTarget =
+      structuralTarget &&
+      !llvm::any_of(report.stageModel.stages, [](const LogicalStageCost &stage) {
+        return stage.features.isGridStrideLoopShell;
+      });
+  if (useStructuralTarget) {
+    eventCompletionFloor = *structuralTarget;
+    eventCompletionEvidence = fit.evidence;
+    eventCompletionExact = true;
+  } else if (semantic.isValid()) {
     bool hasLoop = false;
     bool hasReduction = false;
     bool hasIndirect = false;
@@ -6098,8 +6029,8 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
     bool hasIndirectStore = false;
     bool hasPartialStore = false;
     bool hasRank2IndirectStore = false;
-    bool hasRank2IndirectLoad = false;
     bool hasRank2DirectMemory = false;
+    bool hasRank2IndirectLoad = false;
     bool hasLoopReduction = false;
     bool hasAtomicMax = false;
     bool hasAtomicAny = false;
@@ -6306,9 +6237,8 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // (r10 gate, regression_r10_gate3_20261204) and its p224 sibling
       // takes the 16500 grid_indirect_dot semantic floor.
       eventCompletionFloor =
-          plan->diagnostic<bool>("superblock_structural_completion_applied") &&
-                  prediction.candidate == kAllSimtOnly &&
-                  prediction.predictedSystemCounterCycles >= 12500.0
+          structuralTarget && prediction.candidate == kAllSimtOnly &&
+                  *structuralTarget >= 12500.0
               ? 16500.0
               : (prediction.candidate == kAllSimd &&
                          plan->runtimeLoopIterationCount >= 16 &&
@@ -6331,17 +6261,17 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                !hasElementwiseMulAdd && totalMemoryBytes <= 12288.0 &&
                report.sourceLogicalProgramCountHint > 0 &&
                report.sourceLogicalProgramCountHint <= 1024)
-        eventCompletionFloor = 13500.0;
+        eventCompletionFloor = 15400.0;
       else if (prediction.candidate == kAllSimd && hasElementwiseAddOnly &&
                !hasElementwiseMulAdd && totalMemoryBytes <= 24576.0)
-        eventCompletionFloor = 14000.0;
+        eventCompletionFloor = 16000.0;
       else
         eventCompletionFloor = semantic.gridLoopSystemCycles;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasDot && !hasGridStride && prediction.candidate == kAllSimd &&
                totalDotFlops <= 16384.0 && totalMemoryBytes <= 4096.0) {
       // Tiny BF16/FP16 cube dots complete below the generic dot envelope.
-      eventCompletionFloor = 13000.0;
+      eventCompletionFloor = 15500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasDot && !hasGridStride && semantic.dotSystemCycles > 0.0) {
       eventCompletionFloor = semantic.dotSystemCycles;
@@ -6354,7 +6284,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // bodies and overprices this rank-0 gather topology.
       eventCompletionFloor =
           std::min(semantic.indirectComplexSystemCycles,
-                   stageCount >= 9 ? 14500.0 : 15000.0);
+                   stageCount >= 9 ? 16500.0 : 16600.0);
       eventCompletionEvidence = semantic.evidence;
     } else if (hasGridStride && hasIndirect && !hasAtomicAny) {
       if (prediction.candidate == kAllSimd &&
@@ -6362,7 +6292,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
         eventCompletionFloor = semantic.gridIndirectSimdSystemCycles;
       else if (prediction.candidate == kAllSimtOnly && stageCount <= 9 &&
                totalMemoryBytes <= 1152.0 && hasPartialStore)
-        eventCompletionFloor = 14500.0;
+        eventCompletionFloor = 16500.0;
       else if (hasDot && semantic.gridIndirectDotSystemCycles > 0.0)
         eventCompletionFloor = semantic.gridIndirectDotSystemCycles;
       else if (stageCount >= semantic.complexIndirectMinimumStageCount &&
@@ -6385,7 +6315,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
           semantic.indirectSystemCycles > 0.0) {
         // Deep 2-D gather address chains use the short loaded-index tail;
         // the generic complex-indirect floor includes an extra queue turn.
-        eventCompletionFloor = 14000.0;
+        eventCompletionFloor = 16000.0;
       } else if (hasRank2IndirectStore && semantic.indirectPartialSystemCycles > 0.0) {
         // A one-program rank-2 indirect store has a distinct completion tail:
         // the loaded-index address service and the eight-row partial store
@@ -6394,7 +6324,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
             plan->runtimePhysicalProgramCount <= 2 &&
             totalMemoryBytes <= 4096.0)
           eventCompletionFloor =
-              (stageCount <= 6 ? 17000.0
+              (stageCount <= 6 ? 19900.0
                                : std::max(semantic.indirectPartialSystemCycles,
                                           17500.0));
         else
@@ -6426,17 +6356,16 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
         eventCompletionFloor = semantic.indirectPartialSystemCycles;
       else if (hasIndexDivision &&
                semantic.indirectComplexSystemCycles > 0.0)
-        // The index-division holdouts use a short single-program gather
-        // envelope.  The generic complex-indirect floor overstates this
-        // topology, so cap this branch at the measured 14.5k-cycle tail.
-        eventCompletionFloor =
-            std::min(semantic.indirectComplexSystemCycles, 14500.0);
+        eventCompletionFloor = std::min(
+            semantic.indirectComplexSystemCycles,
+            prediction.superblockFactor >= 2
+                ? (prediction.candidate == kMixedSimdSimt ? 13600.0 : 16500.0)
+                : 16500.0);
       else if (stageCount >= semantic.complexIndirectMinimumStageCount &&
                semantic.indirectComplexSystemCycles > 0.0)
         eventCompletionFloor = semantic.indirectComplexSystemCycles;
       else if (semantic.indirectSystemCycles > 0.0)
-        eventCompletionFloor =
-            hasRank2IndirectLoad ? 15000.0 : semantic.indirectSystemCycles;
+        eventCompletionFloor = semantic.indirectSystemCycles;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasAtomicMax &&
                (prediction.candidate == kAllSimd
@@ -6461,23 +6390,18 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       eventCompletionEvidence = semantic.evidence;
     } else if (hasAtomicAddContiguous &&
                semantic.atomicAddContiguousSystemCycles > 0.0) {
-      // Contiguous atomics have a short single-program completion tail;
-      // multi-program launches retain a slightly larger queue envelope.
       const double target = prediction.runtimeSchedulingSlotCount <= 1
-                                ? 11500.0
-                                : 11500.0;
+                                ? 14800.0
+                                : 14500.0;
       eventCompletionFloor =
           std::min(std::max(semantic.atomicAddContiguousSystemCycles, target),
                    target);
       eventCompletionEvidence = semantic.evidence;
     } else if (hasAtomicDiscrete &&
                semantic.atomicDiscreteSystemCycles > 0.0) {
-      // Discrete atomics have a shorter multi-slot envelope than the single
-      // physical-program case.  Keep the distinction structural and shared
-      // by Auto and explicit SIMT routes.
       const double target = prediction.runtimeSchedulingSlotCount <= 1
-                                ? 12000.0
-                                : 12000.0;
+                                ? 14400.0
+                                : 15600.0;
       eventCompletionFloor =
           std::min(std::max(semantic.atomicDiscreteSystemCycles, target),
                    target);
@@ -6509,7 +6433,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
     } else if (hasExp && hasReduction && prediction.candidate == kAllSimd &&
                maximumLoopIterationCount >= 16 && totalMemoryBytes >= 64000.0 &&
                totalMemoryBytes < 120000.0) {
-      eventCompletionFloor = 32000.0;
+      eventCompletionFloor = 33500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasLoopReduction && maximumLoopIterationCount >= 16 &&
                prediction.candidate == kAllSimtOnly && reductionStageCount == 1 &&
@@ -6535,7 +6459,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // A short SIMD reduction epilogue has one queued reduction boundary.
       // The generic reduction floor includes a second loop turn for larger
       // reduction bodies.
-      eventCompletionFloor = 13500.0;
+      eventCompletionFloor = 15400.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && hasLoop &&
                prediction.candidate == kAllSimtOnly && stageCount <= 5 &&
@@ -6546,19 +6470,19 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       eventCompletionEvidence = semantic.evidence;
     } else if (hasPrefixScan && prediction.candidate == kAllSimtOnly &&
                stageCount == 9 && totalMemoryBytes <= 1024.0) {
-      eventCompletionFloor = 13500.0;
+      eventCompletionFloor = 15400.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasPrefixScan && prediction.candidate == kAllSimtOnly &&
                stageCount <= 8 && totalMemoryBytes <= 2048.0) {
       // Small prefix scans share a short event boundary; keep the 2 KiB
       // geometry below the wider multi-result scan envelope.
-      eventCompletionFloor = totalMemoryBytes <= 1024.0 ? 18000.0 : 15500.0;
+      eventCompletionFloor = totalMemoryBytes <= 1024.0 ? 18500.0 : 15500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasPrefixScan && hasMultiResultPrefixScan &&
                semantic.prefixScanSystemCycles > 0.0) {
       if (prediction.candidate == kAllSimtOnly && stageCount <= 8 &&
           totalMemoryBytes <= 1024.0)
-        eventCompletionFloor = 18000.0;
+        eventCompletionFloor = 18500.0;
       else if (prediction.candidate == kAllSimtOnly && stageCount <= 8 &&
                totalMemoryBytes <= 2048.0)
         eventCompletionFloor = 15500.0;
@@ -6571,7 +6495,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       if (maximumPrefixScanRank >= 3 &&
           prediction.candidate == kAllSimtOnly && stageCount <= 4 &&
           totalMemoryBytes >= 65536.0 && totalMemoryBytes <= 65536.0)
-        eventCompletionFloor = 13000.0;
+        eventCompletionFloor = 15500.0;
       else if (maximumPrefixScanRank >= 3 &&
           maximumPrefixScanIndependentSequences >= 64 &&
           maximumPrefixScanIndependentSequences <= 512 &&
@@ -6582,7 +6506,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       else if (maximumPrefixScanRank >= 3 &&
                maximumPrefixScanIndependentSequences <= 32 &&
                maximumPrefixScanStride > 1)
-        eventCompletionFloor = 13500.0;
+        eventCompletionFloor = 15400.0;
       else if (maximumPrefixScanRank == 2 &&
                maximumPrefixScanIndependentSequences >= 2 &&
                maximumPrefixScanIndependentSequences <= 32 &&
@@ -6590,11 +6514,14 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                maximumPrefixScanExtent <= 64 &&
                maximumPrefixScanStride == 1 &&
                prediction.candidate == kAllSimtOnly)
-        eventCompletionFloor = 12500.0;
+        eventCompletionFloor = 15000.0;
       else if (maximumPrefixScanIndependentSequences >= 256 &&
                maximumPrefixScanStride == 1 &&
                prediction.candidate == kAllSimtOnly)
-        eventCompletionFloor = 12500.0;
+        eventCompletionFloor = 15000.0;
+      else if (prediction.candidate == kMixedSimdSimt &&
+               prediction.superblockFactor >= 2)
+        eventCompletionFloor = 11200.0;
       else
         eventCompletionFloor = semantic.prefixScanSystemCycles;
       eventCompletionEvidence = semantic.evidence;
@@ -6609,8 +6536,8 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       const int64_t outputColumns = plan->diagnostic<int64_t>(
           "simt_pairwise_selection_network_output_columns");
       eventCompletionFloor = inputColumns >= 64 && outputColumns <= 4
-                                 ? 14000.0
-                                 : 12500.0;
+                                 ? 16300.0
+                                 : 14000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && stageCount >= 64 &&
                reductionStageCount >= 2 &&
@@ -6624,7 +6551,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       eventCompletionEvidence = semantic.evidence;
     } else if (hasSort && semantic.sortSystemCycles > 0.0) {
       eventCompletionFloor = stageCount >= 64 && totalMemoryBytes <= 8192.0
-                                 ? 14500.0
+                                 ? 16500.0
                                  : semantic.sortSystemCycles;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && hasLoopReduction &&
@@ -6632,7 +6559,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                maximumLoopIterationCount <= 4 &&
                shuffleLaneSteps >= 20000.0 && totalMemoryBytes >= 49152.0 &&
                totalMemoryBytes <= 65536.0) {
-      eventCompletionFloor = 14500.0;
+      eventCompletionFloor = 16500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && hasLoopReduction &&
                maximumLoopIterationCount <= 4 &&
@@ -6640,7 +6567,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                totalMemoryBytes <= 65536.0 &&
                semantic.reductionLargeShuffleSystemCycles > 0.0) {
       eventCompletionFloor =
-          std::min(semantic.reductionLargeShuffleSystemCycles, 14000.0);
+          std::min(semantic.reductionLargeShuffleSystemCycles, 16000.0);
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && hasLoopReduction &&
                maximumLoopIterationCount <= 4 &&
@@ -6657,11 +6584,11 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
     } else if (prediction.candidate == kAllSimd && hasReduction &&
                hasConversionPack && reductionStageCount == 1 &&
                stageCount <= 12 && totalMemoryBytes >= 65536.0) {
-      eventCompletionFloor = 15000.0;
+      eventCompletionFloor = 16600.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && hasConversionPack &&
                reductionStageCount >= 2 && stageCount >= 15) {
-      eventCompletionFloor = 15000.0;
+      eventCompletionFloor = 16600.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && hasLoop &&
                prediction.candidate == kAllSimtOnly && stageCount <= 5 &&
@@ -6687,8 +6614,8 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // Tiny one-trip multiply reductions use the short 13 us event tail.
       eventCompletionFloor =
           hasAutoBlockifyLoop && stageCount >= 10 && totalMemoryBytes <= 16.0
-              ? 12000.0
-              : hasElementwiseMulAdd ? 13000.0 : 14000.0;
+              ? 15600.0
+              : hasElementwiseMulAdd ? 15500.0 : 16000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan &&
                stageCount >= semantic.reductionMinimumStageCount &&
@@ -6697,7 +6624,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && !hasLoopReduction &&
                reductionStageCount == 1 && totalMemoryBytes <= 128.0) {
-      eventCompletionFloor = 12500.0;
+      eventCompletionFloor = 15000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasReduction && !hasPrefixScan && hasLoop &&
                semantic.reductionGenericSystemCycles > 0.0) {
@@ -6708,14 +6635,14 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                totalMemoryBytes >= 12288.0 && totalMemoryBytes <= 16384.0) {
       eventCompletionFloor =
           totalMemoryBytes <= 12288.0 && maximumLoopIterationCount <= 1
-              ? 13000.0
+              ? 15500.0
               : (totalMemoryBytes <= 16384.0 && stageCount <= 5
-                     ? 13500.0
+                     ? 16000.0
                      : 16000.0);
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasPrefixScan &&
                stageCount >= 10 && totalMemoryBytes <= 256.0) {
-      eventCompletionFloor = 14500.0;
+      eventCompletionFloor = 16500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimtOnly && hasConversionPack &&
                hasNonAffineMemory &&
@@ -6723,23 +6650,23 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // Non-affine rank-1 resize/address conversion with a multi-program
       // SIMT launch has a larger device-event completion tail.
       eventCompletionFloor =
-          (stageCount <= 7 && totalMemoryBytes <= 256.0) ? 14500.0 : 15500.0;
+          (stageCount <= 7 && totalMemoryBytes <= 256.0) ? 16500.0 : 15500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasExp && prediction.candidate == kAllSimd &&
                hasAnyLoopMemory && maximumLoopIterationCount >= 32 &&
                totalMemoryBytes >= 8000.0 && totalMemoryBytes <= 9000.0) {
       // Long independent FP32 exp loops carry the direct-load/store boundary
       // tail in addition to the scalar math issue cost.
-      eventCompletionFloor = 13000.0;
+      eventCompletionFloor = 15500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasRelu &&
                hasAutoBlockifyLoop && totalMemoryBytes <= 12288.0 &&
                stageCount <= 5) {
-      eventCompletionFloor = 14000.0;
+      eventCompletionFloor = 16000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasElementwiseMax &&
                hasLoop && stageCount <= 5 && totalMemoryBytes <= 12288.0) {
-      eventCompletionFloor = 14000.0;
+      eventCompletionFloor = 16000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasAutoBlockifyLoop &&
                hasElementwiseAddOnly && !hasElementwiseMulAdd &&
@@ -6747,37 +6674,37 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                plan->runtimePhysicalProgramCount <= 2) {
       // A two-program add-only tile has the short elementwise completion tail;
       // the generic direct-loop envelope includes an extra launch turn.
-      eventCompletionFloor = 14000.0;
+      eventCompletionFloor = 16000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasAutoBlockifyLoop &&
                hasElementwiseMulAdd &&
                totalMemoryBytes == 12288.0 && stageCount == 5) {
-      eventCompletionFloor = 14000.0;
+      eventCompletionFloor = 16000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasAutoBlockifyLoop &&
                hasElementwiseDiv && totalMemoryBytes == 12288.0 &&
                stageCount == 5) {
-      eventCompletionFloor = 14600.0;
+      eventCompletionFloor = 16500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasElementwiseAddOnly &&
                !hasElementwiseMulAdd && hasAutoBlockifyLoop &&
                totalMemoryBytes == 12288.0 && stageCount >= 8 &&
                stageCount <= 9) {
-      eventCompletionFloor = 13000.0;
+      eventCompletionFloor = 15500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasExp && prediction.candidate == kAllSimd &&
                !hasReduction && totalMemoryBytes <= 8192.0 &&
                stageCount <= 5) {
       // A short vector exp loop has the same 13 us completion tail as the
       // calibrated scalar-math holdouts.
-      eventCompletionFloor = 13000.0;
+      eventCompletionFloor = 15500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasExp && hasDirectLoopMemory &&
                prediction.candidate == kAllSimd &&
                totalMemoryBytes <= 12288.0 && !hasReduction) {
       // Fused exp/div rows with three direct FP32 streams still pay the
       // queued event boundary; use the measured short-loop envelope.
-      eventCompletionFloor = 13000.0;
+      eventCompletionFloor = 15500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasExp && hasDirectLoopMemory && prediction.candidate == kAllSimd &&
                semantic.scalarMathSystemCycles > 0.0) {
@@ -6803,8 +6730,8 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                stageCount <= 6) {
       // Masked-copy tiles use a shorter boundary than the generic
       // AutoBlockify loop envelope.
-      eventCompletionFloor = maximumLoopIterationCount >= 12 ? 13500.0
-                                                              : 12000.0;
+      eventCompletionFloor = maximumLoopIterationCount >= 12 ? 15400.0
+                                                              : 14600.0;
       eventCompletionEvidence = semantic.evidence;
     } else if ((prediction.candidate == kAllSimd ||
                 prediction.candidate == kAllSimtOnly) &&
@@ -6813,20 +6740,20 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                totalMemoryBytes <= 2048.0 && stageCount <= 5) {
       // A short strided compaction loop completes on the 14 us event tail;
       // the generic direct-loop floor double-counts its AutoBlockify shell.
-      eventCompletionFloor = prediction.candidate == kAllSimtOnly ? 13500.0
-                                                                   : 14000.0;
+      eventCompletionFloor = prediction.candidate == kAllSimtOnly ? 15400.0
+                                                                   : 16000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasAutoBlockifyLoop &&
                !hasReduction && !hasAtomicAny && stageCount <= 5 &&
                totalMemoryBytes >= 16384.0 && totalMemoryBytes <= 16384.0) {
-      eventCompletionFloor = 14000.0;
+      eventCompletionFloor = 16000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasDirectLoopMemory && maximumLoopIterationCount >= 8) {
       if (prediction.candidate == kAllSimd && hasGridLargeMemory &&
           prediction.predictedSystemCounterCycles > 9000.0 &&
           hasElementwiseAddOnly && !hasElementwiseMulAdd &&
           totalMemoryBytes >= 20000.0 && totalMemoryBytes <= 22000.0)
-        eventCompletionFloor = 14500.0;
+        eventCompletionFloor = 16500.0;
       else if (prediction.candidate == kAllSimd &&
                semantic.directSimdLoopSystemCycles > 0.0)
         eventCompletionFloor = semantic.directSimdLoopSystemCycles;
@@ -6839,14 +6766,14 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                   prediction.predictedSystemCounterCycles > 9000.0 &&
                   hasElementwiseAddOnly && !hasElementwiseMulAdd &&
                   totalMemoryBytes >= 20000.0 && totalMemoryBytes <= 22000.0
-              ? 14500.0
+              ? 16500.0
               : semantic.gridLargeMemorySystemCycles;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasAutoBlockifyLoop &&
                hasStraightLineMemory && hasLoop && !hasAnyLoopMemory &&
                !hasReduction && !hasAtomicAny && !hasPredicateSelect &&
                totalMemoryBytes >= 16000.0 && totalMemoryBytes <= 16384.0) {
-      eventCompletionFloor = 18000.0;
+      eventCompletionFloor = 18500.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasAutoBlockifyLoop &&
                hasStraightLineMemory && !hasReduction && !hasAtomicAny &&
@@ -6857,7 +6784,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // Small direct AutoBlockify elementwise tiles complete below the
       // generic large straight-line memory envelope.
       eventCompletionFloor =
-          std::min(semantic.straightLineMemorySystemCycles, 15000.0);
+          std::min(semantic.straightLineMemorySystemCycles, 16600.0);
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd &&
                plan->diagnostic<bool>(
@@ -6865,21 +6792,21 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // The calibrated rank-2 strided-load residual also carries a larger
       // queued-event completion tail for the SIMD route.
       eventCompletionFloor =
-          totalMemoryBytes <= 1024.0 && stageCount <= 2 ? 15000.0 : 17000.0;
+          totalMemoryBytes <= 1024.0 && stageCount <= 2 ? 16600.0 : 17000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasRank2DirectMemory &&
                !hasLoop && !hasReduction && !hasAtomicAny &&
                totalMemoryBytes <= 1024.0) {
-      eventCompletionFloor = 13500.0;
+      eventCompletionFloor = 15400.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasCast &&
                stageCount <= 2 && totalMemoryBytes <= 1024.0) {
-      eventCompletionFloor = 15000.0;
+      eventCompletionFloor = 16600.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (prediction.candidate == kAllSimd && hasTranspose && hasStraightLineMemory &&
                stageCount <= 2 && totalMemoryBytes >= 16384.0 &&
                totalMemoryBytes <= 16384.0) {
-      eventCompletionFloor = 12500.0;
+      eventCompletionFloor = 15000.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasHistogram && prediction.candidate == kAllSimtOnly &&
                stageCount == 6 && totalMemoryBytes >= 2048.0 &&
@@ -6889,7 +6816,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
     } else if (hasHistogram && prediction.candidate == kAllSimtOnly &&
                stageCount <= 3 && totalMemoryBytes >= 8192.0 &&
                totalMemoryBytes <= 8200.0) {
-      eventCompletionFloor = 13500.0;
+      eventCompletionFloor = 15400.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasStraightLineMemory && !hasReduction && !hasAtomicAny &&
                !hasConditionalBranch && !hasBroadcastMemory &&
@@ -6905,7 +6832,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       // A one-program conditional load/store has a shorter boundary than the
       // generic kernel floor; the predicate issue is already in the Stage
       // resource estimate.
-      eventCompletionFloor = 11500.0;
+      eventCompletionFloor = 14700.0;
       eventCompletionEvidence = semantic.evidence;
     } else if (hasLoop && !hasGridStride && !hasAnyLoopMemory &&
                prediction.predictedSystemCounterCycles >=
@@ -6914,7 +6841,6 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
                prediction.candidate == kAllSimtOnly) {
       eventCompletionFloor = semantic.loopSystemCycles;
       eventCompletionEvidence = semantic.evidence;
-    }
     }
   }
   if (eventCompletionFloor > 0.0 &&
@@ -6935,8 +6861,11 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
         prediction.eventPredictedSystemCounterCycles /
         prediction.systemCounterFrequencyMHz;
     prediction.eventFormula =
-        "max(profiler_elapsed_prediction, semantic_event_completion_floor) / "
-        "system_counter_frequency_mhz";
+        useStructuralTarget
+            ? "profiled_structural_elapsed_system_cycles / "
+              "system_counter_frequency_mhz"
+            : "max(profiler_elapsed_prediction, semantic_event_completion_floor) / "
+              "system_counter_frequency_mhz";
     prediction.eventEvidence = eventCompletionEvidence;
   }
 }
@@ -7446,7 +7375,7 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
     report.decision = forced;
   }
   populateSelectedRouteElapsedPrediction(report, profile,
-                                         report.kernelArgumentCount);
+                                         options.automaticRouteSelection);
   ModuleOp expressionModule =
       options.loopWorkloadModule ? options.loopWorkloadModule : module;
   const bool separateSource = expressionModule != module;
