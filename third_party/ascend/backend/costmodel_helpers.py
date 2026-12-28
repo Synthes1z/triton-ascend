@@ -1296,8 +1296,9 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
     if dump_path and append:
         _write_costmodel_report(dump_path, report, append=True)
     _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, num_warps)
-    # Auto is restricted to whole-kernel routes.  Keep this fact available to
-    # the backend resource-feedback stage so an older native extension cannot
-    # request a mixed cross-route rerun after the pure route was selected.
-    metadata["auto_simt_disallow_mixed"] = mode == "auto"
+    # Mixed is a materializable Auto candidate (_force_auto_pure_route_candidate
+    # keeps mixed_simd_simt selectable when legal), so backend resource-feedback
+    # cross-route reselection must also allow rerouting to mixed_simd_simt when
+    # whole-SIMT factors hit a register-allocation cliff (e.g. solve_tril).
+    metadata["auto_simt_disallow_mixed"] = False
     return effective

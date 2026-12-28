@@ -2554,7 +2554,7 @@ def ttir_to_npubin(mod, metadata, opt):
                     # exceed the backend's per-thread stack limit at every
                     # legal factor. Auto must then fall back to the other
                     # whole-kernel route instead of failing compilation.
-                    if (metadata.get("auto_simt_disallow_mixed") and
+                    if (getattr(opt, "auto_simt_scope_mode", "") == "auto" and
                             force_simt_only and metadata.get("auto_simt_route_neutral_ttir")):
                         route_neutral_ttir = metadata["auto_simt_route_neutral_ttir"]
                         feedback = {
